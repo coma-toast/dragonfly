@@ -370,7 +370,7 @@ describe('DragonflyEngineAnalytics', () => {
       },
     })
 
-    vi.spyOn(api, 'engineCompactionStats' as keyof typeof api).mockResolvedValue({
+    vi.spyOn(api, 'engineCompactionStats').mockResolvedValue({
       enabled: true,
       connected: true,
       compaction_draft_prewarm: true,
@@ -394,7 +394,7 @@ describe('DragonflyEngineAnalytics', () => {
         rollbacks: 0,
         spool_bytes: 4096,
       },
-    } as never)
+    })
 
     vi.spyOn(api, 'flags').mockResolvedValue({
       flags: [

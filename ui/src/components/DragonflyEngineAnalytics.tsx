@@ -39,13 +39,19 @@ import {
 } from 'recharts'
 import { api } from '../api/client'
 import type {
+  CompactionStatsResponse,
   EngineRecentRequest,
   EngineRepoReport,
   EngineStatsResponse,
+  FlagState,
 } from '../api/types'
 import { chartColors } from '../lib/chartColors'
 
 type TimelineMetric = 'tps' | 'accept' | 'ttft'
+type CompactionFlagKey = 'compaction_draft_prewarm' | 'compaction_draft_tier2'
+
+const COMPACTION_PREWARM_FLAG: CompactionFlagKey = 'compaction_draft_prewarm'
+const COMPACTION_TIER2_FLAG: CompactionFlagKey = 'compaction_draft_tier2'
 
 function pct(v?: number): string {
   return `${((v ?? 0) * 100).toFixed(1)}%`
@@ -108,6 +114,9 @@ export function DragonflyEngineAnalytics({
 }) {
   const theme = useTheme()
   const [stats, setStats] = useState<EngineStatsResponse | null>(initialStats ?? null)
+  const [compactionStats, setCompactionStats] = useState<CompactionStatsResponse | null>(null)
+  const [flags, setFlags] = useState<FlagState[] | null>(null)
+  const [flagPending, setFlagPending] = useState(false)
   const [loading, setLoading] = useState(!initialStats)
   const [selectedRepo, setSelectedRepo] = useState<string>(initialStats?.selected_repo_id ?? '')
   const [repoPinnedByUser, setRepoPinnedByUser] = useState(false)
@@ -117,10 +126,31 @@ export function DragonflyEngineAnalytics({
   const [busyAction, setBusyAction] = useState<'prewarm' | 'reset' | null>(null)
   const [resetOpen, setResetOpen] = useState(false)
 
+  const loadCompactionAndFlags = useCallback(
+    async (repoId?: string) => {
+      const [nextCompaction, nextFlags] = await Promise.all([
+        api.engineCompactionStats({ projectPath, repoId: repoId || undefined }).catch(() => null),
+        api.flags().catch(() => null),
+      ])
+      if (nextCompaction) setCompactionStats(nextCompaction)
+      if (nextFlags?.flags) setFlags(nextFlags.flags)
+    },
+    [projectPath],
+  )
+
   const refresh = useCallback(async () => {
     try {
+      const repoScope = selectedRepo || undefined
+      const compactionReq = api.engineCompactionStats({ projectPath, repoId: repoScope }).catch(() => null)
+      const flagsReq = api.flags().catch(() => null)
       const next = await api.engineStats({ projectPath })
       setStats(next)
+      if (next.connected) {
+        void Promise.all([compactionReq, flagsReq]).then(([nextCompaction, nextFlags]) => {
+          if (nextCompaction) setCompactionStats(nextCompaction)
+          if (nextFlags?.flags) setFlags(nextFlags.flags)
+        })
+      }
     } catch (e) {
       setActionMsg({
         severity: 'error',
@@ -129,17 +159,20 @@ export function DragonflyEngineAnalytics({
     } finally {
       setLoading(false)
     }
-  }, [projectPath])
+  }, [projectPath, selectedRepo])
 
   useEffect(() => {
     if (initialStats) {
       setStats(initialStats)
       setLoading(false)
+      if (initialStats.connected) {
+        void loadCompactionAndFlags(selectedRepo || initialStats.project_repo_id)
+      }
       return
     }
     setLoading(true)
     void refresh()
-  }, [initialStats, refresh])
+  }, [initialStats, refresh, loadCompactionAndFlags, selectedRepo])
 
   useEffect(() => {
     if (!stats?.repos?.length || repoPinnedByUser) return
@@ -241,8 +274,97 @@ export function DragonflyEngineAnalytics({
   )
 
   const comp = activeReport?.comparison
-  const drafterData = useMemo(
-    () => [
+  const prewarmFlag = flags?.find((f) => f.key === COMPACTION_PREWARM_FLAG)
+  const tier2Flag = flags?.find((f) => f.key === COMPACTION_TIER2_FLAG)
+  const prewarmLocked = !!prewarmFlag && (prewarmFlag.locked || prewarmFlag.source === 'env')
+  const tier2Locked = !!tier2Flag && (tier2Flag.locked || tier2Flag.source === 'env')
+  const prewarmEnabled =
+    prewarmFlag?.enabled ??
+    compactionStats?.compaction_draft_prewarm ??
+    stats?.compaction_draft_prewarm ??
+    false
+  const tier2Enabled =
+    tier2Flag?.enabled ??
+    compactionStats?.compaction_draft_tier2 ??
+    stats?.compaction_draft_tier2 ??
+    false
+
+  const handleToggleCompactionFlag = async (key: CompactionFlagKey, nextEnabled: boolean) => {
+    if (flagPending) return
+    const isPrewarm = key === COMPACTION_PREWARM_FLAG
+    if ((isPrewarm && prewarmLocked) || (!isPrewarm && tier2Locked)) return
+
+    const prevFlags = flags
+    const prevCompaction = compactionStats
+    const prevStats = stats
+    setFlagPending(true)
+    if (flags) {
+      setFlags(flags.map((f) => (f.key === key ? { ...f, enabled: nextEnabled, source: 'setting' } : f)))
+    }
+    if (compactionStats) {
+      setCompactionStats({ ...compactionStats, [key]: nextEnabled })
+    }
+    if (stats) {
+      setStats({ ...stats, [key]: nextEnabled })
+    }
+    try {
+      const res = await api.setFlag(key, nextEnabled)
+      if (res.flags) setFlags(res.flags)
+      setActionMsg({
+        severity: 'success',
+        text: `${isPrewarm ? 'Compaction Draft Prewarm' : 'Tier 2 Distillation'} ${nextEnabled ? 'enabled' : 'disabled'}`,
+      })
+    } catch (e) {
+      setFlags(prevFlags)
+      setCompactionStats(prevCompaction)
+      setStats(prevStats)
+      setActionMsg({
+        severity: 'error',
+        text: e instanceof Error ? e.message : `Failed to update ${key}`,
+      })
+    } finally {
+      setFlagPending(false)
+    }
+  }
+
+  const sessionSuffixStats = useMemo(() => {
+    let reqCycles = 0
+    let reqAccepted = 0
+    let reqDrafted = 0
+    for (const r of recentList) {
+      reqCycles += r.session_suffix_cycles ?? 0
+      reqAccepted += r.session_suffix_accepted ?? 0
+      reqDrafted += r.session_suffix_drafted ?? 0
+    }
+    const cycles = comp?.session_suffix_cycles ?? compactionStats?.totals?.cycles ?? reqCycles
+    const accepted =
+      comp?.session_suffix_accepted ?? compactionStats?.totals?.accepted_tokens ?? reqAccepted
+    const drafted =
+      comp?.session_suffix_drafted ?? compactionStats?.totals?.drafted_tokens ?? reqDrafted
+    const avgPerCycle =
+      comp?.session_suffix_avg_per_cycle ?? (cycles > 0 ? accepted / cycles : 0)
+    const baseMtpAvg = comp?.mtp_head_avg_per_cycle ?? 0
+    const repoNgramAvg = comp?.repo_ngram_avg_per_cycle ?? 0
+    const deltaVsMtp = comp?.delta_tok_per_cycle_vs_mtp ?? 0
+    const deltaSessionVsMtp =
+      comp?.delta_session_tok_per_cycle_vs_mtp ??
+      (cycles > 0 && (comp?.mtp_head_cycles ?? 0) > 0 ? avgPerCycle - baseMtpAvg : 0)
+    return {
+      cycles,
+      accepted,
+      drafted,
+      avgPerCycle,
+      baseMtpAvg,
+      repoNgramAvg,
+      deltaVsMtp,
+      deltaSessionVsMtp,
+      activeOverlays: compactionStats?.active_overlays ?? compactionStats?.totals?.session_count ?? 0,
+      overlayTokens: compactionStats?.totals?.total_tokens ?? 0,
+    }
+  }, [comp, compactionStats, recentList])
+
+  const drafterData = useMemo(() => {
+    const base = [
       {
         name: 'Repo N-Gram',
         avgPerCycle: comp?.repo_ngram_avg_per_cycle ?? 0,
@@ -264,9 +386,24 @@ export function DragonflyEngineAnalytics({
         accepted: comp?.mtp_head_accepted ?? 0,
         cycles: comp?.mtp_head_cycles ?? 0,
       },
-    ],
-    [comp, activeReport],
-  )
+    ]
+    if (sessionSuffixStats.cycles > 0 || sessionSuffixStats.avgPerCycle > 0) {
+      base.push({
+        name: 'Session Suffix',
+        avgPerCycle: Number(sessionSuffixStats.avgPerCycle.toFixed(2)),
+        acceptPct: Number(
+          (
+            (sessionSuffixStats.drafted > 0
+              ? sessionSuffixStats.accepted / sessionSuffixStats.drafted
+              : (comp?.session_suffix_accept_rate ?? 0)) * 100
+          ).toFixed(1),
+        ),
+        accepted: sessionSuffixStats.accepted,
+        cycles: sessionSuffixStats.cycles,
+      })
+    }
+    return base
+  }, [comp, activeReport, sessionSuffixStats])
 
   const orderData = useMemo(() => {
     const bo = activeReport?.by_order ?? {}
@@ -486,6 +623,108 @@ export function DragonflyEngineAnalytics({
             </Grid>
           </Grid>
 
+          <Card variant="outlined">
+            <CardContent>
+              <Stack
+                direction="row"
+                spacing={1.5}
+                useFlexGap
+                sx={{ alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', mb: 1.5 }}
+              >
+                <Stack direction="row" spacing={1} useFlexGap sx={{ alignItems: 'center', flexWrap: 'wrap' }}>
+                  <Typography variant="subtitle2">Compaction Draft</Typography>
+                  <Chip
+                    size="small"
+                    color={prewarmEnabled ? 'success' : 'default'}
+                    variant="outlined"
+                    label={prewarmEnabled ? 'Prewarm Active' : 'Prewarm Off'}
+                  />
+                  <Chip
+                    size="small"
+                    color={tier2Enabled || compactionStats?.tier2_enabled ? 'info' : 'default'}
+                    variant="outlined"
+                    label={tier2Enabled || compactionStats?.tier2_enabled ? 'Tier 2 Enabled' : 'Tier 2 Disabled'}
+                  />
+                </Stack>
+                <Stack direction="row" spacing={2} useFlexGap sx={{ alignItems: 'center', flexWrap: 'wrap' }}>
+                  <FormControlLabel
+                    control={
+                      <Switch
+                        size="small"
+                        checked={prewarmEnabled}
+                        disabled={prewarmLocked || flagPending}
+                        onChange={(_e, checked) => void handleToggleCompactionFlag(COMPACTION_PREWARM_FLAG, checked)}
+                        slotProps={{ input: { 'aria-label': 'Compaction Draft Prewarm' } }}
+                      />
+                    }
+                    label={<Typography variant="body2">Compaction Draft Prewarm</Typography>}
+                  />
+                  <FormControlLabel
+                    control={
+                      <Switch
+                        size="small"
+                        checked={tier2Enabled}
+                        disabled={tier2Locked || flagPending}
+                        onChange={(_e, checked) => void handleToggleCompactionFlag(COMPACTION_TIER2_FLAG, checked)}
+                        slotProps={{ input: { 'aria-label': 'Tier 2 Distillation' } }}
+                      />
+                    }
+                    label={<Typography variant="body2">Tier 2 Distillation</Typography>}
+                  />
+                </Stack>
+              </Stack>
+
+              <Grid container spacing={1.5}>
+                <Grid size={{ xs: 12, md: 6 }}>
+                  <Table size="small">
+                    <TableBody>
+                      <TableRow>
+                        <TableCell>session_suffix vs base drafter</TableCell>
+                        <TableCell align="right" sx={{ fontVariantNumeric: 'tabular-nums' }}>
+                          {sessionSuffixStats.avgPerCycle.toFixed(2)} tok/cycle vs{' '}
+                          {sessionSuffixStats.baseMtpAvg.toFixed(2)} tok/cycle MTP (
+                          {sessionSuffixStats.repoNgramAvg.toFixed(2)} Repo N-gram)
+                        </TableCell>
+                      </TableRow>
+                      <TableRow>
+                        <TableCell>delta_tok_per_cycle_vs_mtp</TableCell>
+                        <TableCell align="right" sx={{ fontVariantNumeric: 'tabular-nums' }}>
+                          {fmtDelta(sessionSuffixStats.deltaVsMtp)} tok/cycle
+                          {sessionSuffixStats.cycles > 0
+                            ? ` (session ${fmtDelta(sessionSuffixStats.deltaSessionVsMtp)} tok/cycle)`
+                            : ''}
+                        </TableCell>
+                      </TableRow>
+                    </TableBody>
+                  </Table>
+                </Grid>
+                <Grid size={{ xs: 12, md: 6 }}>
+                  <Table size="small">
+                    <TableBody>
+                      <TableRow>
+                        <TableCell>active_overlays / session_suffix_accepted</TableCell>
+                        <TableCell align="right" sx={{ fontVariantNumeric: 'tabular-nums' }}>
+                          {fmtNum(sessionSuffixStats.activeOverlays)} active_overlays ·{' '}
+                          {fmtNum(sessionSuffixStats.accepted)} session_suffix_accepted (
+                          {fmtNum(sessionSuffixStats.overlayTokens)} tok)
+                        </TableCell>
+                      </TableRow>
+                      <TableRow>
+                        <TableCell>Tier 2 status</TableCell>
+                        <TableCell align="right" sx={{ fontVariantNumeric: 'tabular-nums' }}>
+                          {tier2Enabled || compactionStats?.tier2_enabled ? 'Enabled' : 'Disabled'} ·{' '}
+                          {fmtNum(compactionStats?.tier2?.jobs_completed)} completed ·{' '}
+                          {fmtNum(compactionStats?.tier2?.promotions)} promotions ·{' '}
+                          {fmtNum(compactionStats?.tier2?.jobs_queued)} queued
+                        </TableCell>
+                      </TableRow>
+                    </TableBody>
+                  </Table>
+                </Grid>
+              </Grid>
+            </CardContent>
+          </Card>
+
           <Grid container spacing={2}>
             <Grid size={{ xs: 12, lg: 6 }}>
               <Card variant="outlined">
@@ -551,7 +790,7 @@ export function DragonflyEngineAnalytics({
                     <Grid size={{ xs: 12, sm: 6 }}>
                       <Box sx={{ height: 220 }}>
                         <ResponsiveContainer>
-                          <BarChart data={drafterData}>
+                          <BarChart data={drafterData} margin={{ right: 16 }}>
                             <CartesianGrid strokeDasharray="3 3" stroke={theme.palette.divider} />
                             <XAxis dataKey="name" tick={{ fill: theme.palette.text.secondary, fontSize: 10 }} />
                             <YAxis tick={{ fill: theme.palette.text.secondary, fontSize: 10 }} />
