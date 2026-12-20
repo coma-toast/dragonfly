@@ -30,6 +30,7 @@ import (
 	"github.com/coma-toast/dragonfly/internal/indexer"
 	"github.com/coma-toast/dragonfly/internal/mcp"
 	"github.com/coma-toast/dragonfly/internal/trail"
+	"github.com/coma-toast/dragonfly/internal/watcher"
 )
 
 // No t.Parallel: mutates db globals, flags snapshot, and engine prewarm hook state.
@@ -666,6 +667,7 @@ func TestCompactionEmissionGatingDebounceAndProxyEndpoints(t *testing.T) {
 
 func TestCompactionBundleHooksEndToEnd(t *testing.T) {
 	h := setupFlagsAPI(t)
+	t.Cleanup(watcher.StopAll)
 	resetCompactionDedupForTest()
 	defer resetCompactionDedupForTest()
 	restoreDebounce := setCompactionDebounceForTest(20 * time.Millisecond)
@@ -720,16 +722,14 @@ func TestCompactionBundleHooksEndToEnd(t *testing.T) {
 
 	require.NoError(t, db.SetSetting("dragonfly_engine_url", mockEngine.URL))
 
-	projDir := t.TempDir()
+	projDir, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(projDir, ".gitignore"), []byte("ignored_dir/\n"), 0o644))
 	require.NoError(t, os.WriteFile(filepath.Join(projDir, ".env"), []byte("DB_PASS=supersecret\n"), 0o644))
-	require.NoError(t, os.MkdirAll(filepath.Join(projDir, "pkg"), 0o755))
-	authPath := filepath.Join(projDir, "pkg", "auth.go")
-	require.NoError(t, os.WriteFile(authPath, []byte("package pkg\n\nfunc VerifyToken(tok string) bool {\n\treturn len(tok) > 0\n}\n"), 0o644))
-	_, err := db.IndexDB.Exec(
-		`INSERT INTO symbols (project_path, file, fqn, name, kind, skeleton, start_line, end_line) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		projDir, "pkg/auth.go", "pkg.VerifyToken", "VerifyToken", "function", "func VerifyToken(tok string) bool", 3, 5,
-	)
+	require.NoError(t, os.MkdirAll(filepath.Join(projDir, "svc"), 0o755))
+	authPath := filepath.Join(projDir, "svc", "auth.go")
+	require.NoError(t, os.WriteFile(authPath, []byte("package svc\n\nfunc VerifyToken(tok string) bool {\n\treturn len(tok) > 0\n}\n"), 0o644))
+	_, _, _, err = indexer.IndexFile(authPath, projDir)
 	require.NoError(t, err)
 
 	const openAIKey = "sk-live-1234567890abcdefghijklmnop"
@@ -766,7 +766,7 @@ func TestCompactionBundleHooksEndToEnd(t *testing.T) {
 
 	// 1. Flags off -> zero HTTP calls across all hook sources and mock pi-ade payload.
 	callStoreContext("sess-off-mcp", "off mcp content", "off-mcp", "", nil)
-	_, err = contextnotes.StoreOffload("sess-off-offload", projDir, "off offload content", "get_file_context", map[string]any{"file": "pkg/auth.go"}, "pkg/auth.go")
+	_, err = contextnotes.StoreOffload("sess-off-offload", projDir, "off offload content", "get_file_context", map[string]any{"file": "svc/auth.go"}, "svc/auth.go")
 	require.NoError(t, err)
 	offNote, err := contextnotes.Store("sess-off-edit", "line1\nline2 remove me for tokens\nline3", "off-edit", projDir, nil, "", nil, nil)
 	require.NoError(t, err)
@@ -777,7 +777,7 @@ func TestCompactionBundleHooksEndToEnd(t *testing.T) {
 		SessionID:   "parent-off",
 		ProjectPath: projDir,
 		Brief:       "off brief",
-		Pointers:    []handoff.PointerInput{{Key: "pkg/auth.go|VerifyToken", Note: "auth check"}},
+		Pointers:    []handoff.PointerInput{{Key: "svc/auth.go|VerifyToken", Note: "auth check"}},
 	})
 	require.NoError(t, err)
 	oOff, err := hs.Open(ctx, handoff.OpenRequest{Handoff: hOff.Ref, ProjectPath: projDir})
@@ -792,7 +792,7 @@ func TestCompactionBundleHooksEndToEnd(t *testing.T) {
 		"spans": []RawCompactionSpan{
 			{RelPath: "", Text: "user: check " + openAIKey, SourceKind: "message", Weight: 1},
 			{RelPath: ".env", Text: "DB_PASS=supersecret", SourceKind: "read_file", Weight: 1},
-			{RelPath: "pkg/auth.go", Text: "VerifyToken jwt=" + jwtTok, SourceKind: "modified_file", Weight: 2},
+			{RelPath: "svc/auth.go", Text: "VerifyToken jwt=" + jwtTok, SourceKind: "modified_file", Weight: 2},
 		},
 	}
 	piBytes, err := json.Marshal(piPayload)
@@ -820,7 +820,7 @@ func TestCompactionBundleHooksEndToEnd(t *testing.T) {
 	// 2b. StoreOffload: .env skipped, safe path emits with 8-char hash + redaction.
 	_, err = contextnotes.StoreOffload("sess-offload-env", projDir, "DB_PASS=supersecret", "get_file_context", map[string]any{"file": ".env"}, ".env")
 	require.NoError(t, err)
-	_, err = contextnotes.StoreOffload("sess-offload-on", projDir, "offload key="+openAIKey, "get_file_context", map[string]any{"file": "pkg/auth.go"}, "pkg/auth.go")
+	_, err = contextnotes.StoreOffload("sess-offload-on", projDir, "offload key="+openAIKey, "get_file_context", map[string]any{"file": "svc/auth.go"}, "svc/auth.go")
 	require.NoError(t, err)
 
 	// 2c. contextnotes.Edit: TokensReclaimed > 0 emits pruned region + retained summary.
@@ -843,19 +843,19 @@ func TestCompactionBundleHooksEndToEnd(t *testing.T) {
 		SessionID:   "parent-on",
 		ProjectPath: projDir,
 		Brief:       "Trace VerifyToken handling",
-		Pointers:    []handoff.PointerInput{{Key: "pkg/auth.go|VerifyToken", Note: "verify"}},
+		Pointers:    []handoff.PointerInput{{Key: "svc/auth.go|VerifyToken", Note: "verify"}},
 	})
 	require.NoError(t, err)
 	oOn, err := hs.Open(ctx, handoff.OpenRequest{Handoff: hOn.Ref, ProjectPath: projDir})
 	require.NoError(t, err)
 
-	require.NoError(t, os.WriteFile(authPath, []byte("package pkg\n\nfunc VerifyToken(tok string) bool {\n\t// updated\n\treturn tok != \"\" && len(tok) > 3\n}\n"), 0o644))
+	require.NoError(t, os.WriteFile(authPath, []byte("package svc\n\nfunc VerifyToken(tok string) bool {\n\t// updated\n\treturn tok != \"\" && len(tok) > 3\n}\n"), 0o644))
 	_, err = hs.Complete(ctx, handoff.CompleteRequest{
 		SessionID:    oOn.SessionID,
 		ProjectPath:  projDir,
 		Content:      "Updated VerifyToken with jwt=" + jwtTok,
 		Summary:      "Updated VerifyToken",
-		ChangedFiles: []string{"pkg/auth.go", ".env"},
+		ChangedFiles: []string{"svc/auth.go", ".env"},
 	})
 	require.NoError(t, err)
 
@@ -885,7 +885,7 @@ func TestCompactionBundleHooksEndToEnd(t *testing.T) {
 	}
 	mu.Unlock()
 
-	expectedAuthSum := sha256.Sum256([]byte("pkg/auth.go"))
+	expectedAuthSum := sha256.Sum256([]byte("svc/auth.go"))
 	expectedAuthHash := hex.EncodeToString(expectedAuthSum[:])[:8]
 
 	// Assert MCP store_context bundle.
@@ -982,11 +982,11 @@ func TestCompactionBundleHooksEndToEnd(t *testing.T) {
 
 	// 3. Offline engine fails open across hooks and endpoint.
 	engineOffline.Store(true)
-	_, err = contextnotes.StoreOffload("sess-offline-hook", projDir, "safe offline offload", "get_file_context", map[string]any{"file": "pkg/auth.go"}, "pkg/auth.go")
+	_, err = contextnotes.StoreOffload("sess-offline-hook", projDir, "safe offline offload", "get_file_context", map[string]any{"file": "svc/auth.go"}, "svc/auth.go")
 	require.NoError(t, err)
 	time.Sleep(60 * time.Millisecond)
 
-	reqPiOffline := httptest.NewRequest(http.MethodPost, "/api/engine/compaction", strings.NewReader(`{"project_path":`+mustJSON(t, projDir)+`,"session_id":"sess-pi-offline","trigger":"compact","spans":[{"rel_path":"pkg/auth.go","text":"func offlinePi() {}","weight":1}]}`))
+	reqPiOffline := httptest.NewRequest(http.MethodPost, "/api/engine/compaction", strings.NewReader(`{"project_path":`+mustJSON(t, projDir)+`,"session_id":"sess-pi-offline","trigger":"compact","spans":[{"rel_path":"svc/auth.go","text":"func offlinePi() {}","weight":1}]}`))
 	reqPiOffline.Host = "127.0.0.1:7830"
 	recPiOffline := httptest.NewRecorder()
 	h.ServeHTTP(recPiOffline, reqPiOffline)

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/coma-toast/dragonfly/internal/context"
@@ -16,6 +17,38 @@ import (
 	"github.com/coma-toast/dragonfly/internal/realtime"
 	"github.com/coma-toast/dragonfly/internal/sys"
 )
+
+var (
+	compactionHookMu sync.RWMutex
+	compactionHook   func(contextnotes.CompactionEvent)
+)
+
+// CompactionSpan is an alias to contextnotes.CompactionSpan for MCP compaction hooks.
+type CompactionSpan = contextnotes.CompactionSpan
+
+// CompactionEvent is an alias to contextnotes.CompactionEvent for MCP compaction hooks.
+type CompactionEvent = contextnotes.CompactionEvent
+
+// SetCompactionHook registers a non-blocking callback invoked when store_context stores a
+// non-kv_repair note.
+func SetCompactionHook(fn func(CompactionEvent)) {
+	compactionHookMu.Lock()
+	compactionHook = fn
+	compactionHookMu.Unlock()
+}
+
+func emitCompactionEvent(ev CompactionEvent) {
+	if len(ev.Spans) == 0 {
+		return
+	}
+	compactionHookMu.RLock()
+	fn := compactionHook
+	compactionHookMu.RUnlock()
+	if fn == nil {
+		return
+	}
+	go fn(ev)
+}
 
 func handleStoreContext(toolArgs map[string]interface{}, emb embedder.Interface, start time.Time, cpuStart sys.CPUSample, args map[string]interface{}) interface{} {
 	sessionID, _ := toolArgs["session_id"].(string)
@@ -40,6 +73,26 @@ func handleStoreContext(toolArgs map[string]interface{}, emb embedder.Interface,
 		return out
 	}
 	realtime.Notify(realtime.KnowledgeBase)
+	if !contextnotes.IsKvRepairStore(kind, tags) {
+		relPath := ""
+		for _, k := range []string{"rel_path", "file", "path"} {
+			if v, ok := metadata[k].(string); ok && strings.TrimSpace(v) != "" {
+				relPath = strings.TrimSpace(v)
+				break
+			}
+		}
+		emitCompactionEvent(CompactionEvent{
+			ProjectPath: projectPath,
+			SessionID:   res.SessionID,
+			Trigger:     "store_context",
+			Spans: []CompactionSpan{{
+				Text:       content,
+				RelPath:    relPath,
+				SourceKind: "context_note",
+				Weight:     1,
+			}},
+		})
+	}
 	out := map[string]interface{}{
 		"ref":                   res.Ref,
 		"label":                 res.Label,

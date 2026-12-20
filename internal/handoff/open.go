@@ -7,6 +7,7 @@ import (
 	"errors"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	astcontext "github.com/coma-toast/dragonfly/internal/context"
 	"github.com/coma-toast/dragonfly/internal/contextnotes"
@@ -93,6 +94,44 @@ type rowQuerier interface {
 	QueryRow(query string, args ...any) *sql.Row
 }
 
+var (
+	compactionHookMu sync.RWMutex
+	compactionHook   func(CompactionEvent)
+)
+
+// CompactionSpan is an alias to contextnotes.CompactionSpan for handoff compaction hooks.
+type CompactionSpan = contextnotes.CompactionSpan
+
+// CompactionEvent is an alias to contextnotes.CompactionEvent for handoff compaction hooks.
+type CompactionEvent = contextnotes.CompactionEvent
+
+// SetCompactionHook registers a non-blocking callback invoked when a handoff opens or completes.
+func SetCompactionHook(fn func(CompactionEvent)) {
+	compactionHookMu.Lock()
+	compactionHook = fn
+	compactionHookMu.Unlock()
+}
+
+func hasCompactionHook() bool {
+	compactionHookMu.RLock()
+	fn := compactionHook
+	compactionHookMu.RUnlock()
+	return fn != nil
+}
+
+func emitCompactionEvent(ev CompactionEvent) {
+	if len(ev.Spans) == 0 {
+		return
+	}
+	compactionHookMu.RLock()
+	fn := compactionHook
+	compactionHookMu.RUnlock()
+	if fn == nil {
+		return
+	}
+	go fn(ev)
+}
+
 // Open mints a child session for a handoff, or resumes the child named by req.SessionID, and
 // returns the compact digest (OP-1–OP-3, OP-5, OP-11, HO-9).
 func (s *realService) Open(ctx context.Context, req OpenRequest) (*OpenResponse, error) {
@@ -141,6 +180,9 @@ func (s *realService) Open(ctx context.Context, req OpenRequest) (*OpenResponse,
 		project = h.project
 	}
 	resp.ProjectPath = project
+	if req.Next == nil {
+		s.emitOpenCompaction(h, sid, project)
+	}
 	switch {
 	case !resumed:
 		childrenOpened.Inc()
@@ -154,6 +196,47 @@ func (s *realService) Open(ctx context.Context, req OpenRequest) (*OpenResponse,
 		s.logger.Info("Resumed handoff child", lifecycleArgs(h.tree, ref, h.parent, sid, project)...)
 	}
 	return resp, nil
+}
+
+func (s *realService) emitOpenCompaction(h *handoffRow, sid SessionID, project string) {
+	if !hasCompactionHook() {
+		return
+	}
+	var spans []CompactionSpan
+	if items, err := loadSnapshotItems(h.ref, SectionPointer); err == nil && len(items) > 0 {
+		root := mappedProject(h.project, project)
+		fileCache := map[string][]string{}
+		fullCount := 0
+		for _, it := range items {
+			mode := modeSkeleton
+			if it.kind == pointerKindFile {
+				mode = modeAuto
+			}
+			v := expandPointer(it, root, mode, &fullCount, fileCache)
+			if strings.TrimSpace(v.item.Content) == "" {
+				continue
+			}
+			spans = append(spans, CompactionSpan{
+				Text:       v.item.Content,
+				RelPath:    it.fileRel,
+				SourceKind: "handoff_pointer",
+				Weight:     2,
+			})
+		}
+	}
+	if strings.TrimSpace(h.brief) != "" {
+		spans = append(spans, CompactionSpan{
+			Text:       h.brief,
+			SourceKind: "handoff_brief",
+			Weight:     1,
+		})
+	}
+	emitCompactionEvent(CompactionEvent{
+		ProjectPath: project,
+		SessionID:   string(sid),
+		Trigger:     "handoff_open",
+		Spans:       spans,
+	})
 }
 
 // loadLiveHandoff reads ref and fails with CodeHandoffNotFound or, past the tree TTL,

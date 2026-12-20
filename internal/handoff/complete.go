@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/coma-toast/dragonfly/internal/contextnotes"
@@ -96,6 +98,7 @@ func (s *realService) Complete(ctx context.Context, req CompleteRequest) (*Compl
 		return nil, err
 	}
 	promoted := s.promoteResultMemory(c.parent, project, stored.Ref, content)
+	s.emitCompleteCompaction(c, project, content, req.ChangedFiles)
 	s.waiters.notify(c.tree)
 	childrenCompleted.WithLabelValues(string(status)).Inc()
 	treeTokens.Observe(float64(c.treeTokens))
@@ -117,6 +120,78 @@ func (s *realService) Complete(ctx context.Context, req CompleteRequest) (*Compl
 		SupersededRef:    c.supersededRef,
 		TokensSaved:      saved,
 	}, nil
+}
+
+func (s *realService) emitCompleteCompaction(c completingChild, project, content string, changedFiles []string) {
+	if !hasCompactionHook() {
+		return
+	}
+	spans := []CompactionSpan{{
+		Text:       content,
+		SourceKind: "handoff_result",
+		Weight:     1,
+	}}
+	seenRel := map[string]bool{}
+	changedSet := map[string]bool{}
+	for _, f := range changedFiles {
+		if trimmed := strings.TrimSpace(f); trimmed != "" {
+			changedSet[filepath.ToSlash(filepath.Clean(trimmed))] = true
+		}
+	}
+	if items, err := loadSnapshotItems(c.ref, SectionPointer); err == nil && len(items) > 0 {
+		fileCache := map[string][]string{}
+		fullCount := 0
+		for _, it := range items {
+			v := expandPointer(it, project, modeAuto, &fullCount, fileCache)
+			rel := filepath.ToSlash(filepath.Clean(it.fileRel))
+			isChanged := v.item.Change == ChangeModified || v.item.Change == ChangeMoved || changedSet[rel]
+			if !isChanged || strings.TrimSpace(v.item.Content) == "" {
+				continue
+			}
+			seenRel[rel] = true
+			spans = append(spans, CompactionSpan{
+				Text:       v.item.Content,
+				RelPath:    it.fileRel,
+				SourceKind: "handoff_modified_pointer",
+				Weight:     2,
+			})
+		}
+	}
+	for _, f := range changedFiles {
+		rel := strings.TrimSpace(f)
+		if rel == "" {
+			continue
+		}
+		cleanRel := filepath.ToSlash(filepath.Clean(rel))
+		if seenRel[cleanRel] {
+			continue
+		}
+		abs := absUnder(project, rel)
+		if abs == "" {
+			continue
+		}
+		info, err := os.Stat(abs)
+		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 || info.Size() > 256*1024 {
+			continue
+		}
+		data, err := os.ReadFile(abs)
+		if err != nil || len(data) == 0 {
+			continue
+		}
+		seenRel[cleanRel] = true
+		spans = append(spans, CompactionSpan{
+			Text:       string(data),
+			RelPath:    rel,
+			SourceKind: "handoff_changed_file",
+			Weight:     2,
+		})
+	}
+	emitCompactionEvent(CompactionEvent{
+		ProjectPath: project,
+		SessionID:   string(c.parent),
+		Trigger:     "handoff_complete",
+		Spans:       spans,
+	})
 }
 
 // completeTx supersedes the child's current result, records the new one, sets the child's

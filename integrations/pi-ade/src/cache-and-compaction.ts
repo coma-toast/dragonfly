@@ -1,4 +1,6 @@
-import type { DragonflyClient, DragonflyPiStats, StoreContextResult } from "./dragonfly-client.ts";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
+import type { CompactionBundleSpan, DragonflyClient, DragonflyPiStats, StoreContextResult } from "./dragonfly-client.ts";
 import { getEnv } from "./env.ts";
 
 /**
@@ -97,6 +99,80 @@ export async function handleBeforeAgentStart(
   return undefined;
 }
 
+const MAX_COMPACTION_FILE_BYTES = 256 * 1024;
+
+function extractMessageText(content: unknown): string {
+  if (typeof content === "string") {
+    return content;
+  }
+  if (Array.isArray(content)) {
+    const textParts = content.filter(
+      (c): c is { type: string; text?: string } =>
+        typeof c === "object" && c !== null && typeof (c as any).type === "string" && typeof (c as any).text === "string"
+    );
+    return textParts.map(p => p.text!).join("\n");
+  }
+  return "";
+}
+
+async function buildFileCompactionSpan(
+  filePath: string,
+  projectPath: string,
+  sourceKind: string,
+  weight: number
+): Promise<CompactionBundleSpan | null> {
+  const relPath = filePath.trim();
+  if (!relPath) return null;
+  const baseName = path.basename(relPath).toLowerCase();
+  if (baseName === ".env" || baseName.startsWith(".env.")) {
+    return { text: relPath, rel_path: relPath, source_kind: sourceKind, weight };
+  }
+  let text = relPath;
+  try {
+    const absPath = path.isAbsolute(relPath) ? relPath : path.resolve(projectPath || ".", relPath);
+    const st = await fs.stat(absPath);
+    if (st.isFile() && st.size > 0 && st.size <= MAX_COMPACTION_FILE_BYTES) {
+      const content = await fs.readFile(absPath, "utf8");
+      if (content && !content.includes("\u0000")) {
+        text = content;
+      }
+    }
+  } catch {
+    // Fall back to the path string when file cannot be read locally.
+  }
+  return { text, rel_path: relPath, source_kind: sourceKind, weight };
+}
+
+function dispatchCompactionBundle(
+  client: DragonflyClient,
+  messages: Array<{ role?: string; content?: unknown }>,
+  fileOps: { readFiles?: string[]; modifiedFiles?: string[] }
+): void {
+  void (async () => {
+    try {
+      const spans: CompactionBundleSpan[] = [];
+      for (const msg of messages) {
+        const msgText = extractMessageText(msg.content).trim();
+        if (!msgText) continue;
+        const text = msg.role ? `${msg.role}: ${msgText}` : msgText;
+        spans.push({ text, rel_path: "", source_kind: "message", weight: 1 });
+      }
+      for (const f of fileOps.readFiles ?? []) {
+        const sp = await buildFileCompactionSpan(f, client.projectPath, "read_file", 1);
+        if (sp) spans.push(sp);
+      }
+      for (const f of fileOps.modifiedFiles ?? []) {
+        const sp = await buildFileCompactionSpan(f, client.projectPath, "modified_file", 2);
+        if (sp) spans.push(sp);
+      }
+      if (spans.length === 0) return;
+      await client.postCompactionBundle({ trigger: "compact", spans });
+    } catch {
+      // Fail open: never let compaction prewarm disturb compaction.
+    }
+  })();
+}
+
 /**
  * Handles the turn_end event by pruning old tool results if context usage exceeds the threshold.
  * 
@@ -177,16 +253,7 @@ export async function handleTurnEndPrune(
     }
 
     // Extract text content
-    let text = "";
-    if (typeof entry.message.content === "string") {
-      text = entry.message.content;
-    } else if (Array.isArray(entry.message.content)) {
-      const textParts = entry.message.content.filter(
-        (c): c is { type: string; text?: string } => 
-          typeof c === "object" && c !== null && typeof (c as any).type === "string" && typeof (c as any).text === "string"
-      );
-      text = textParts.map(p => p.text!).join("\n");
-    }
+    const text = extractMessageText(entry.message.content);
 
     if (!text || text.startsWith("[ctx_")) {
       continue;
@@ -268,6 +335,8 @@ export async function handleSessionBeforeCompact(
   const prep = event.preparation;
   const messages = prep.messagesToSummarize ?? [];
   const fileOps = prep.fileOps ?? {};
+
+  dispatchCompactionBundle(client, messages, fileOps);
 
   // Extract refs and build summary lines
   const refs = new Set<string>();

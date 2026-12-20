@@ -15,11 +15,14 @@ import (
 	"sync"
 	"time"
 
+	"github.com/coma-toast/dragonfly/internal/contextnotes"
 	"github.com/coma-toast/dragonfly/internal/db"
 	"github.com/coma-toast/dragonfly/internal/engineclient"
 	"github.com/coma-toast/dragonfly/internal/flags"
+	"github.com/coma-toast/dragonfly/internal/handoff"
 	"github.com/coma-toast/dragonfly/internal/ignorefiles"
 	"github.com/coma-toast/dragonfly/internal/indexer"
+	"github.com/coma-toast/dragonfly/internal/mcp"
 	"github.com/coma-toast/dragonfly/internal/memory"
 	"github.com/coma-toast/dragonfly/internal/ngramopt"
 	"github.com/coma-toast/dragonfly/internal/realtime"
@@ -566,6 +569,30 @@ func RegisterEnginePrewarmHook() {
 	prewarmHookOnce.Do(func() {
 		indexer.RegisterCommitHook(scheduleEnginePrewarm)
 	})
+}
+
+func scheduleCompactionEvent(ev contextnotes.CompactionEvent) {
+	if len(ev.Spans) == 0 {
+		return
+	}
+	spans := make([]RawCompactionSpan, 0, len(ev.Spans))
+	for _, sp := range ev.Spans {
+		spans = append(spans, RawCompactionSpan{
+			Text:       sp.Text,
+			RelPath:    sp.RelPath,
+			SourceKind: sp.SourceKind,
+			Weight:     sp.Weight,
+		})
+	}
+	ScheduleCompactionBundle(ev.ProjectPath, ev.SessionID, ev.Trigger, spans)
+}
+
+// RegisterCompactionBundleHooks wires context-note, handoff, and MCP hooks to
+// emit debounced, sanitized compaction bundles when compaction draft prewarming is enabled.
+func RegisterCompactionBundleHooks() {
+	contextnotes.SetCompactionHook(scheduleCompactionEvent)
+	handoff.SetCompactionHook(scheduleCompactionEvent)
+	mcp.SetCompactionHook(scheduleCompactionEvent)
 }
 
 func scheduleEnginePrewarm(projectPath string) {

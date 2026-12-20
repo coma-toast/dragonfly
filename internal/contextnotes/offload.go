@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/coma-toast/dragonfly/internal/db"
@@ -48,10 +49,80 @@ type offloadMeta struct {
 	Args json.RawMessage `json:"args"`
 }
 
+// CompactionSpan is an unsanitized text span emitted for compaction draft prewarming.
+type CompactionSpan struct {
+	Text       string
+	RelPath    string
+	SourceKind string
+	Weight     int
+}
+
+// CompactionEvent is emitted asynchronously when context is stored, offloaded, edited, or handed off.
+type CompactionEvent struct {
+	ProjectPath string
+	SessionID   string
+	Trigger     string
+	Spans       []CompactionSpan
+}
+
+var (
+	compactionHookMu sync.RWMutex
+	compactionHook   func(CompactionEvent)
+)
+
+// SetCompactionHook registers a non-blocking callback invoked when context notes are stored,
+// offloaded, or edited with reclaimed tokens.
+func SetCompactionHook(fn func(CompactionEvent)) {
+	compactionHookMu.Lock()
+	compactionHook = fn
+	compactionHookMu.Unlock()
+}
+
+func emitCompactionEvent(ev CompactionEvent) {
+	if len(ev.Spans) == 0 {
+		return
+	}
+	compactionHookMu.RLock()
+	fn := compactionHook
+	compactionHookMu.RUnlock()
+	if fn == nil {
+		return
+	}
+	go fn(ev)
+}
+
+func offloadRelPath(args map[string]any, target string) string {
+	for _, k := range []string{"file", "path", "rel_path"} {
+		if raw, ok := args[k].(string); ok && strings.TrimSpace(raw) != "" {
+			return strings.TrimSpace(raw)
+		}
+	}
+	t := strings.TrimSpace(target)
+	if t != "" && !strings.ContainsAny(t, " \t\r\n") && (strings.Contains(t, "/") || strings.Contains(t, ".")) {
+		return t
+	}
+	return ""
+}
+
 // StoreOffload stores a full tool result as an offload note, without embedding it.
 func StoreOffload(sessionID, projectPath, text, tool string, args map[string]any, target string) (*StoreResult, error) {
 	label := strings.TrimSpace(tool + " " + target)
-	return Store(sessionID, text, label, projectPath, nil, KindOffload, map[string]any{"tool": tool, "args": args}, nil)
+	res, err := Store(sessionID, text, label, projectPath, nil, KindOffload, map[string]any{"tool": tool, "args": args}, nil)
+	if err != nil {
+		return nil, err
+	}
+	emitCompactionEvent(CompactionEvent{
+		ProjectPath: projectPath,
+		SessionID:   res.SessionID,
+		Trigger:     "offload",
+		Spans: []CompactionSpan{{
+			Text:       text,
+			RelPath:    offloadRelPath(args, target),
+			SourceKind: "offload",
+			Weight:     1,
+		}},
+	})
+	return res, nil
 }
 
 // OffloadStub is the line prepended to a truncated result, pointing at the full one.

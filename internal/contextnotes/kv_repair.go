@@ -112,6 +112,12 @@ func IsKvRepairNote(n Note) bool {
 	return hasKvRepairTag(n.Tags)
 }
 
+// IsKvRepairStore reports whether store inputs resolve to a kv_repair archive.
+func IsKvRepairStore(kind string, tags interface{}) bool {
+	resolved, _ := resolveStoreKind(kind, normalizeTags(tags), nil)
+	return resolved == KindKvRepair
+}
+
 func resolveStoreKind(kind string, tagStr string, metadata map[string]interface{}) (string, string) {
 	kind = strings.TrimSpace(kind)
 	if kind == "" && hasKvRepairTag(tagStr) {
