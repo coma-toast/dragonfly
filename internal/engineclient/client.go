@@ -46,11 +46,63 @@ type StatsResponse struct {
 // PrewarmRequest is sent to POST /admin/api/ngram/prewarm.
 type PrewarmRequest struct {
 	RepoID         string   `json:"repo_id"`
+	SessionID      string   `json:"session_id,omitempty"`
+	Scope          string   `json:"scope,omitempty"`
 	Model          string   `json:"model,omitempty"`
 	VocabKey       string   `json:"vocab_key,omitempty"`
 	Texts          []string `json:"texts,omitempty"`
 	TokenSequences [][]int  `json:"token_sequences,omitempty"`
 	Weight         int      `json:"weight,omitempty"`
+}
+
+// CompactionSpan is one sanitized text span included in a compaction bundle.
+type CompactionSpan struct {
+	Text         string `json:"text"`
+	SourceKind   string `json:"source_kind,omitempty"`
+	Weight       int    `json:"weight,omitempty"`
+	FilePathHash string `json:"file_path_hash,omitempty"`
+}
+
+// CompactionBundleRequest is sent to POST /admin/api/draft/compaction.
+type CompactionBundleRequest struct {
+	RepoID    string           `json:"repo_id"`
+	SessionID string           `json:"session_id,omitempty"`
+	VocabKey  string           `json:"vocab_key,omitempty"`
+	Model     string           `json:"model,omitempty"`
+	Trigger   string           `json:"trigger,omitempty"`
+	Spans     []CompactionSpan `json:"spans"`
+}
+
+// CompactionBundleResponse is returned by POST /admin/api/draft/compaction.
+type CompactionBundleResponse struct {
+	Status         string `json:"status"`
+	RepoID         string `json:"repo_id"`
+	SessionID      string `json:"session_id"`
+	VocabKey       string `json:"vocab_key"`
+	SpansIngested  int    `json:"spans_ingested"`
+	TokensIngested int    `json:"tokens_ingested"`
+	OverlayTokens  int    `json:"overlay_tokens"`
+	ActiveOverlays int    `json:"active_overlays"`
+}
+
+// CompactionStatsResponse is returned by GET /admin/api/draft/compaction/stats.
+type CompactionStatsResponse struct {
+	Enabled        bool             `json:"enabled"`
+	Tier2Enabled   bool             `json:"tier2_enabled"`
+	Scope          string           `json:"scope,omitempty"`
+	ActiveOverlays int              `json:"active_overlays"`
+	Overlays       []map[string]any `json:"overlays,omitempty"`
+	Totals         map[string]any   `json:"totals,omitempty"`
+	Tier2          map[string]any   `json:"tier2,omitempty"`
+	Error          string           `json:"error,omitempty"`
+}
+
+// CompactionRollbackResponse is returned by POST /admin/api/draft/compaction/rollback.
+type CompactionRollbackResponse struct {
+	Status       string `json:"status"`
+	RepoID       string `json:"repo_id,omitempty"`
+	Detached     bool   `json:"detached"`
+	SpoolCleared bool   `json:"spool_cleared"`
 }
 
 // PrewarmResponse is returned by POST /admin/api/ngram/prewarm.
@@ -312,4 +364,100 @@ func (c *Client) Tokenize(ctx context.Context, model, prompt string) ([]int, err
 	}
 	c.recordSuccess()
 	return parsed.Tokens, nil
+}
+
+// doCompactionRequest sends an HTTP request to a compaction admin endpoint and
+// decodes JSON into out. HTTP 403 and 404 do not trip the shared circuit breaker.
+func (c *Client) doCompactionRequest(ctx context.Context, method, path string, payload any, out any) (disabled bool, errMsg string) {
+	if !c.Enabled() || c.circuitOpen(time.Now()) {
+		return false, ""
+	}
+	var bodyReader io.Reader
+	if payload != nil {
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			return false, err.Error()
+		}
+		bodyReader = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.cfg.BaseURL+path, bodyReader)
+	if err != nil {
+		return false, ""
+	}
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if c.cfg.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+c.cfg.APIKey)
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		c.recordFailure(time.Now())
+		return false, err.Error()
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotFound {
+		return true, ""
+	}
+	if resp.StatusCode >= 400 {
+		c.recordFailure(time.Now())
+		return false, resp.Status
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if err != nil {
+		c.recordFailure(time.Now())
+		return false, err.Error()
+	}
+	if err := json.Unmarshal(body, out); err != nil {
+		c.recordFailure(time.Now())
+		return false, err.Error()
+	}
+	c.recordSuccess()
+	return false, ""
+}
+
+// PostCompactionBundle sends sanitized context spans to POST /admin/api/draft/compaction.
+// HTTP 403/404 returns Status="disabled" without tripping the shared circuit breaker.
+func (c *Client) PostCompactionBundle(ctx context.Context, payload CompactionBundleRequest) (CompactionBundleResponse, error) {
+	var out CompactionBundleResponse
+	disabled, _ := c.doCompactionRequest(ctx, http.MethodPost, "/admin/api/draft/compaction", payload, &out)
+	if disabled {
+		return CompactionBundleResponse{Status: "disabled"}, nil
+	}
+	return out, nil
+}
+
+// GetCompactionStats fetches compaction draft overlay stats from GET /admin/api/draft/compaction/stats.
+// HTTP 403/404 returns Enabled=false without tripping the shared circuit breaker.
+func (c *Client) GetCompactionStats(ctx context.Context, repoID string) (CompactionStatsResponse, error) {
+	path := "/admin/api/draft/compaction/stats"
+	if repoID != "" {
+		q := url.Values{}
+		q.Set("repo_id", repoID)
+		path += "?" + q.Encode()
+	}
+	var out CompactionStatsResponse
+	disabled, errMsg := c.doCompactionRequest(ctx, http.MethodGet, path, nil, &out)
+	if disabled {
+		return CompactionStatsResponse{Enabled: false}, nil
+	}
+	if errMsg != "" && out.Error == "" {
+		out.Error = errMsg
+	}
+	return out, nil
+}
+
+// RollbackCompaction detaches a compaction overlay and optionally clears its spool via POST /admin/api/draft/compaction/rollback.
+// HTTP 403/404 returns Status="disabled" without tripping the shared circuit breaker.
+func (c *Client) RollbackCompaction(ctx context.Context, repoID string, clearSpool bool) (CompactionRollbackResponse, error) {
+	payload := map[string]any{"clear_spool": clearSpool}
+	if repoID != "" {
+		payload["repo_id"] = repoID
+	}
+	var out CompactionRollbackResponse
+	disabled, _ := c.doCompactionRequest(ctx, http.MethodPost, "/admin/api/draft/compaction/rollback", payload, &out)
+	if disabled {
+		return CompactionRollbackResponse{Status: "disabled"}, nil
+	}
+	return out, nil
 }

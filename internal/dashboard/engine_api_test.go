@@ -562,7 +562,13 @@ func TestCompactionEmissionGatingDebounceAndProxyEndpoints(t *testing.T) {
 	require.NoError(t, db.SetSetting("dragonfly_engine_url", mockEngine.URL))
 	projDir := t.TempDir()
 
-	// 1. Flags off -> zero HTTP calls from EmitCompactionBundle, ScheduleCompactionBundle, and POST /api/engine/compaction.
+	// 1. Invalid JSON returns 400; flags off -> zero HTTP calls from EmitCompactionBundle, ScheduleCompactionBundle, and POST /api/engine/compaction.
+	reqBad := httptest.NewRequest(http.MethodPost, "/api/engine/compaction", strings.NewReader(`{not-json`))
+	reqBad.Host = "127.0.0.1:7830"
+	recBad := httptest.NewRecorder()
+	h.ServeHTTP(recBad, reqBad)
+	require.Equal(t, http.StatusBadRequest, recBad.Code)
+
 	restoreDebounce := setCompactionDebounceForTest(20 * time.Millisecond)
 	defer restoreDebounce()
 
