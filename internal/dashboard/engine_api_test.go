@@ -2,6 +2,8 @@ package dashboard
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -12,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,6 +22,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/coma-toast/dragonfly/internal/db"
+	"github.com/coma-toast/dragonfly/internal/engineclient"
 	"github.com/coma-toast/dragonfly/internal/flags"
 	"github.com/coma-toast/dragonfly/internal/indexer"
 	"github.com/coma-toast/dragonfly/internal/trail"
@@ -432,4 +436,220 @@ func TestEngineAutofillFallbackWhenSettingsAbsent(t *testing.T) {
 	det := detectLocalEngineWith(context.Background(), zeroPortSettings, fallbackSrv.URL)
 	assert.True(t, det.Detected)
 	assert.Equal(t, "http://127.0.0.1:8000", det.EngineURL)
+}
+
+func TestSanitizeCompactionSpans(t *testing.T) {
+	resetCompactionDedupForTest()
+	defer resetCompactionDedupForTest()
+
+	projDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(projDir, ".gitignore"), []byte("ignored_dir/\n"), 0o644))
+
+	const openAIKey = "sk-live-1234567890abcdefghijklmnop"
+	const jwtTok = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature12345"
+	oversized := strings.Repeat("a", 256*1024+1)
+
+	rawSpans := []RawCompactionSpan{
+		{RelPath: ".env", Text: "FOO=bar", SourceKind: "file", Weight: 1},
+		{RelPath: "certs/server.pem", Text: "PEM DATA", SourceKind: "file", Weight: 1},
+		{RelPath: "ignored_dir/data.go", Text: "package ignored", SourceKind: "file", Weight: 1},
+		{RelPath: "bin/blob.dat", Text: "abc\x00def", SourceKind: "file", Weight: 1},
+		{RelPath: "huge/file.txt", Text: oversized, SourceKind: "file", Weight: 1},
+		{RelPath: "pkg/auth.go", Text: "key := \"" + openAIKey + "\"\ntok := \"" + jwtTok + "\"", SourceKind: "file", Weight: 2},
+		// Duplicate of the redacted span above for same (session, repo): must be skipped.
+		{RelPath: "pkg/auth.go", Text: "key := \"" + openAIKey + "\"\ntok := \"" + jwtTok + "\"", SourceKind: "file", Weight: 2},
+	}
+
+	got := SanitizeCompactionSpans(projDir, "sess-1", "repo-1", rawSpans)
+	require.Len(t, got, 1)
+
+	expectedSum := sha256.Sum256([]byte("pkg/auth.go"))
+	expectedHash := hex.EncodeToString(expectedSum[:])[:8]
+
+	assert.Equal(t, expectedHash, got[0].FilePathHash)
+	assert.NotContains(t, got[0].FilePathHash, "pkg/auth.go")
+	assert.NotContains(t, got[0].Text, openAIKey)
+	assert.NotContains(t, got[0].Text, jwtTok)
+	assert.Contains(t, got[0].Text, "[REDACTED:api_key]")
+	assert.Contains(t, got[0].Text, "[REDACTED:jwt]")
+
+	// Same text under a different session is not deduplicated.
+	gotOtherSess := SanitizeCompactionSpans(projDir, "sess-2", "repo-1", []RawCompactionSpan{
+		{RelPath: "pkg/auth.go", Text: "plain safe text", SourceKind: "file", Weight: 1},
+	})
+	require.Len(t, gotOtherSess, 1)
+
+	// Resetting dedup allows the exact same span again.
+	resetCompactionDedupForTest()
+	gotAfterReset := SanitizeCompactionSpans(projDir, "sess-1", "repo-1", []RawCompactionSpan{
+		{RelPath: "pkg/auth.go", Text: "key := \"" + openAIKey + "\"\ntok := \"" + jwtTok + "\"", SourceKind: "file", Weight: 2},
+	})
+	require.Len(t, gotAfterReset, 1)
+
+	// Bounded 1024-entry LRU evicts the oldest entry after 1024 additional distinct spans.
+	resetCompactionDedupForTest()
+	require.Len(t, SanitizeCompactionSpans(projDir, "sess-lru", "repo-1", []RawCompactionSpan{
+		{RelPath: "pkg/first.go", Text: "first-lru-entry", SourceKind: "file", Weight: 1},
+	}), 1)
+	batch := make([]RawCompactionSpan, 1024)
+	for i := 0; i < 1024; i++ {
+		batch[i] = RawCompactionSpan{RelPath: "pkg/fill.go", Text: fmt.Sprintf("fill-%d", i), SourceKind: "file", Weight: 1}
+	}
+	require.Len(t, SanitizeCompactionSpans(projDir, "sess-lru", "repo-1", batch), 1024)
+	require.Len(t, SanitizeCompactionSpans(projDir, "sess-lru", "repo-1", []RawCompactionSpan{
+		{RelPath: "pkg/first.go", Text: "first-lru-entry", SourceKind: "file", Weight: 1},
+	}), 1)
+}
+
+func TestCompactionEmissionGatingDebounceAndProxyEndpoints(t *testing.T) {
+	h := setupFlagsAPI(t)
+	resetCompactionDedupForTest()
+	defer resetCompactionDedupForTest()
+
+	var engineCalls atomic.Int32
+	var mu sync.Mutex
+	var capturedBundles []engineclient.CompactionBundleRequest
+	var engineOffline atomic.Bool
+
+	mockEngine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if engineOffline.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/admin/api/draft/compaction":
+			engineCalls.Add(1)
+			var req engineclient.CompactionBundleRequest
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+			mu.Lock()
+			capturedBundles = append(capturedBundles, req)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status":          "ok",
+				"repo_id":         req.RepoID,
+				"session_id":      req.SessionID,
+				"spans_ingested":  len(req.Spans),
+				"tokens_ingested": 24,
+				"overlay_tokens":  24,
+				"active_overlays": 1,
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/admin/api/draft/compaction/stats":
+			engineCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"enabled":         true,
+				"tier2_enabled":   true,
+				"scope":           "session",
+				"active_overlays": 1,
+				"totals":          map[string]any{"spans": 3},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/admin/api/draft/compaction/rollback":
+			engineCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status":        "ok",
+				"repo_id":       "demo",
+				"detached":      true,
+				"spool_cleared": true,
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/admin/api/ngram/stats":
+			_ = json.NewEncoder(w).Encode(map[string]any{"enabled": true, "mode": "dynamic"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockEngine.Close()
+
+	require.NoError(t, db.SetSetting("dragonfly_engine_url", mockEngine.URL))
+	projDir := t.TempDir()
+
+	// 1. Flags off -> zero HTTP calls from EmitCompactionBundle, ScheduleCompactionBundle, and POST /api/engine/compaction.
+	restoreDebounce := setCompactionDebounceForTest(20 * time.Millisecond)
+	defer restoreDebounce()
+
+	err := EmitCompactionBundle(context.Background(), projDir, "s-off", "handoff", []RawCompactionSpan{
+		{RelPath: "main.go", Text: "package main", SourceKind: "file", Weight: 1},
+	})
+	require.NoError(t, err)
+	ScheduleCompactionBundle(projDir, "s-off", "handoff", []RawCompactionSpan{
+		{RelPath: "main.go", Text: "package main", SourceKind: "file", Weight: 1},
+	})
+	time.Sleep(50 * time.Millisecond)
+
+	reqOff := httptest.NewRequest(http.MethodPost, "/api/engine/compaction", strings.NewReader(`{"project_path":`+mustJSON(t, projDir)+`,"session_id":"s-off","spans":[{"rel_path":"main.go","text":"package main"}]}`))
+	reqOff.Host = "127.0.0.1:7830"
+	recOff := httptest.NewRecorder()
+	h.ServeHTTP(recOff, reqOff)
+	require.Equal(t, http.StatusOK, recOff.Code)
+	assert.Contains(t, recOff.Body.String(), `"enabled":false`)
+	assert.Contains(t, recOff.Body.String(), `"connected":false`)
+
+	// Enable engine flag only, prewarm flag still off -> still zero HTTP calls.
+	require.NoError(t, db.SetSetting(flags.KeyDragonflyEngine, "true"))
+	flags.Reload()
+	err = EmitCompactionBundle(context.Background(), projDir, "s-off2", "handoff", []RawCompactionSpan{
+		{RelPath: "main.go", Text: "package main", SourceKind: "file", Weight: 1},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, int32(0), engineCalls.Load())
+
+	// 2. Enable both KeyDragonflyEngine and KeyCompactionDraftPrewarm -> burst coalesces to 1 call.
+	require.NoError(t, db.SetSetting(flags.KeyCompactionDraftPrewarm, "true"))
+	require.NoError(t, db.SetSetting(flags.KeyCompactionDraftTier2, "true"))
+	flags.Reload()
+
+	ScheduleCompactionBundle(projDir, "s-burst", "compaction", []RawCompactionSpan{
+		{RelPath: "a.go", Text: "func first() {}", SourceKind: "file", Weight: 1},
+	})
+	ScheduleCompactionBundle(projDir, "s-burst", "compaction", []RawCompactionSpan{
+		{RelPath: "b.go", Text: "func second() {}", SourceKind: "file", Weight: 1},
+	})
+
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(capturedBundles) == 1
+	}, 2*time.Second, 10*time.Millisecond)
+	mu.Lock()
+	assert.Len(t, capturedBundles[0].Spans, 2)
+	mu.Unlock()
+
+	// 3. Dashboard endpoints: /api/engine/stats includes new flags; /api/engine/compaction, /stats, /rollback proxy cleanly.
+	reqStats := httptest.NewRequest(http.MethodGet, "/api/engine/stats", nil)
+	reqStats.Host = "127.0.0.1:7830"
+	recStats := httptest.NewRecorder()
+	h.ServeHTTP(recStats, reqStats)
+	require.Equal(t, http.StatusOK, recStats.Code)
+	var engStats engineStatsAPIResponse
+	require.NoError(t, json.Unmarshal(recStats.Body.Bytes(), &engStats))
+	assert.True(t, engStats.CompactionDraftPrewarm)
+	assert.True(t, engStats.CompactionDraftTier2)
+
+	reqCStats := httptest.NewRequest(http.MethodGet, "/api/engine/compaction/stats?repo_id=demo", nil)
+	reqCStats.Host = "127.0.0.1:7830"
+	recCStats := httptest.NewRecorder()
+	h.ServeHTTP(recCStats, reqCStats)
+	require.Equal(t, http.StatusOK, recCStats.Code)
+	assert.Contains(t, recCStats.Body.String(), `"compaction_draft_prewarm":true`)
+	assert.Contains(t, recCStats.Body.String(), `"compaction_draft_tier2":true`)
+
+	reqRollback := httptest.NewRequest(http.MethodPost, "/api/engine/compaction/rollback", strings.NewReader(`{"repo_id":"demo","clear_spool":true}`))
+	reqRollback.Host = "127.0.0.1:7830"
+	recRollback := httptest.NewRecorder()
+	h.ServeHTTP(recRollback, reqRollback)
+	require.Equal(t, http.StatusOK, recRollback.Code)
+	assert.Contains(t, recRollback.Body.String(), `"detached":true`)
+
+	// 4. Offline engine fails open cleanly.
+	engineOffline.Store(true)
+	err = EmitCompactionBundle(context.Background(), projDir, "s-offline", "compaction", []RawCompactionSpan{
+		{RelPath: "c.go", Text: "func offlineSafe() {}", SourceKind: "file", Weight: 1},
+	})
+	require.NoError(t, err)
+
+	reqOffline := httptest.NewRequest(http.MethodPost, "/api/engine/compaction", strings.NewReader(`{"project_path":`+mustJSON(t, projDir)+`,"session_id":"s-offline2","spans":[{"rel_path":"d.go","text":"func d() {}"}]}`))
+	reqOffline.Host = "127.0.0.1:7830"
+	recOffline := httptest.NewRecorder()
+	h.ServeHTTP(recOffline, reqOffline)
+	require.Equal(t, http.StatusOK, recOffline.Code)
+	assert.Contains(t, recOffline.Body.String(), `"connected":false`)
 }
