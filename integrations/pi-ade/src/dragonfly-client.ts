@@ -7,6 +7,8 @@ import { getEnv } from "./env.ts";
 export interface DragonflyClientConfig {
   /** Base URL of the Dragonfly server. */
   baseUrl?: string;
+  /** Dashboard HTTP base URL (for /api/engine/* endpoints). */
+  dashboardUrl?: string;
   /** MCP URL. */
   mcpUrl?: string;
   /** Session ID. */
@@ -105,6 +107,26 @@ export interface EncodeStats {
 }
 
 /**
+ * Unsanitized compaction span sent to POST /api/engine/compaction.
+ */
+export interface CompactionBundleSpan {
+  text: string;
+  rel_path?: string;
+  source_kind?: string;
+  weight?: number;
+}
+
+/**
+ * Request payload for POST /api/engine/compaction.
+ */
+export interface CompactionBundleRequest {
+  projectPath?: string;
+  sessionId?: string;
+  trigger: string;
+  spans: CompactionBundleSpan[];
+}
+
+/**
  * Creates an empty stats object.
  */
 export function createEmptyStats(): DragonflyPiStats {
@@ -123,6 +145,7 @@ export function createEmptyStats(): DragonflyPiStats {
  */
 export class DragonflyClient {
   public baseUrl: string;
+  public dashboardUrl: string;
   public mcpUrl: string;
   public sessionId: string;
   public projectPath: string;
@@ -144,6 +167,18 @@ export class DragonflyClient {
       rawMcpUrl?.replace(/\/mcp$/, "");
 
     this.baseUrl = rawBaseUrl || "http://127.0.0.1:7821";
+    const rawDashboardUrl = getEnv(env, "DRAGONFLY_DASHBOARD_URL", "AST_DASHBOARD_URL");
+    if (cfg.dashboardUrl !== undefined) {
+      this.dashboardUrl = cfg.dashboardUrl;
+    } else if (rawDashboardUrl) {
+      this.dashboardUrl = rawDashboardUrl;
+    } else if (cfg.baseUrl !== undefined) {
+      this.dashboardUrl = cfg.baseUrl;
+    } else if (rawBaseUrl && !/:7821\/?$/.test(rawBaseUrl)) {
+      this.dashboardUrl = rawBaseUrl;
+    } else {
+      this.dashboardUrl = "http://127.0.0.1:7830";
+    }
     this.mcpUrl = rawMcpUrl || `${this.baseUrl}/mcp`;
     this.sessionId =
       getEnv(env, "DRAGONFLY_SESSION_ID", "AST_CODEC_SESSION_ID") ||
@@ -156,6 +191,7 @@ export class DragonflyClient {
     this.snapshotTtlMs = 5000;
 
     if (cfg.baseUrl !== undefined) this.baseUrl = cfg.baseUrl;
+    if (cfg.dashboardUrl !== undefined) this.dashboardUrl = cfg.dashboardUrl;
     if (cfg.mcpUrl !== undefined) this.mcpUrl = cfg.mcpUrl;
     if (cfg.sessionId !== undefined) this.sessionId = cfg.sessionId;
     if (cfg.projectPath !== undefined) this.projectPath = cfg.projectPath;
@@ -458,5 +494,32 @@ export class DragonflyClient {
     if (typeof payload._rawText === "string") return payload._rawText;
 
     return JSON.stringify(payload);
+  }
+
+  /**
+   * Sends a compaction bundle to POST /api/engine/compaction, failing open on any error.
+   */
+  async postCompactionBundle(payload: CompactionBundleRequest): Promise<void> {
+    if (!payload.spans || payload.spans.length === 0) return;
+    try {
+      const res = await fetch(`${this.dashboardUrl}/api/engine/compaction`, {
+        method: "POST",
+        headers: {
+          ...this.getHeaders(),
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          project_path: payload.projectPath ?? this.projectPath,
+          session_id: payload.sessionId ?? this.sessionId,
+          trigger: payload.trigger,
+          spans: payload.spans
+        }),
+        signal: AbortSignal.timeout(this.timeoutMs)
+      });
+      if (!res.ok) return;
+      await res.arrayBuffer().catch(() => {});
+    } catch {
+      // Fail open: ignore all network and non-2xx errors.
+    }
   }
 }

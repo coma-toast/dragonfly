@@ -145,6 +145,21 @@ func Edit(in EditInput, emb embedder.Interface) (*EditResult, error) {
 	}
 	res.Changed = true
 	res.Revision = current + 1
+	if res.TokensReclaimed > 0 && !IsKvRepairNote(note) {
+		var spans []CompactionSpan
+		if pruned := strings.TrimSpace(prunedRegionForEdit(action, note.Content, in)); pruned != "" {
+			spans = append(spans, CompactionSpan{Text: pruned, SourceKind: "context_edit_pruned", Weight: 1})
+		}
+		if next != "" {
+			spans = append(spans, CompactionSpan{Text: next, SourceKind: "context_edit_retained", Weight: 1})
+		}
+		emitCompactionEvent(CompactionEvent{
+			ProjectPath: note.ProjectPath,
+			SessionID:   note.SessionID,
+			Trigger:     "context_edit",
+			Spans:       spans,
+		})
+	}
 	if emb != nil {
 		go EmbedNote(ref, note.SessionID, note.Label, next, emb)
 	}
@@ -254,6 +269,29 @@ func splitLines(s string) []string {
 		return nil
 	}
 	return strings.Split(s, "\n")
+}
+
+func prunedRegionForEdit(action, beforeContent string, in EditInput) string {
+	if action == EditReplace || action == EditDelete {
+		if in.StartLine > 0 && in.EndLine > 0 {
+			lines := strings.Split(beforeContent, "\n")
+			if in.StartLine <= len(lines) && in.EndLine <= len(lines) && in.StartLine <= in.EndLine {
+				return strings.Join(lines[in.StartLine-1:in.EndLine], "\n")
+			}
+		}
+		if strings.TrimSpace(in.Pattern) != "" {
+			if re, err := regexp.Compile(in.Pattern); err == nil {
+				limit := in.MaxReplacements
+				if limit <= 0 || limit > maxEditMatch {
+					limit = maxEditMatch
+				}
+				if matches := re.FindAllString(beforeContent, limit); len(matches) > 0 {
+					return strings.Join(matches, "\n")
+				}
+			}
+		}
+	}
+	return beforeContent
 }
 
 // revertTarget resolves the body to restore. Revisions are monotonic, so reverting

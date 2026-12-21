@@ -2,6 +2,7 @@ package engineclient
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -124,5 +125,164 @@ func TestFeatureDragonflyEngineFlagAndStandaloneSafety(t *testing.T) {
 		rrOff, err := cOff.ResetStats(context.Background(), "demo-repo", false)
 		require.NoError(t, err)
 		assert.Empty(t, rrOff.Status)
+	})
+}
+
+func TestCompactionClientAndCircuitBreaker(t *testing.T) {
+	t.Run("compaction flags default off", func(t *testing.T) {
+		t.Setenv("DRAGONFLY_COMPACTION_DRAFT_PREWARM", "")
+		t.Setenv("DRAGONFLY_COMPACTION_DRAFT_TIER2", "")
+		dbtest.Init(t)
+		flags.Reload()
+
+		assert.False(t, flags.Enabled(flags.KeyCompactionDraftPrewarm))
+		assert.False(t, flags.Enabled(flags.KeyCompactionDraftTier2))
+	})
+
+	t.Run("disabled client makes zero HTTP calls for compaction methods", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		c := New(Config{Enabled: false, BaseURL: srv.URL, Timeout: 200 * time.Millisecond})
+		postResp, err := c.PostCompactionBundle(context.Background(), CompactionBundleRequest{
+			RepoID:    "repo-1",
+			SessionID: "s1",
+			Spans:     []CompactionSpan{{Text: "hello"}},
+		})
+		require.NoError(t, err)
+		assert.Empty(t, postResp.Status)
+
+		statsResp, err := c.GetCompactionStats(context.Background(), "repo-1")
+		require.NoError(t, err)
+		assert.False(t, statsResp.Enabled)
+
+		rbResp, err := c.RollbackCompaction(context.Background(), "repo-1", true)
+		require.NoError(t, err)
+		assert.Empty(t, rbResp.Status)
+
+		assert.Equal(t, int32(0), calls.Load())
+	})
+
+	t.Run("403 and 404 on compaction endpoints do not trip shared circuit breaker", func(t *testing.T) {
+		var statsCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/admin/api/draft/compaction":
+				w.WriteHeader(http.StatusForbidden)
+			case "/admin/api/draft/compaction/stats":
+				w.WriteHeader(http.StatusNotFound)
+			case "/admin/api/draft/compaction/rollback":
+				w.WriteHeader(http.StatusForbidden)
+			case "/admin/api/ngram/stats":
+				statsCalls.Add(1)
+				_, _ = w.Write([]byte(`{"totals":{"requests_served":1},"repos":[]}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		c := New(Config{
+			Enabled:          true,
+			BaseURL:          srv.URL,
+			Timeout:          time.Second,
+			FailureThreshold: 1,
+			Cooldown:         10 * time.Second,
+		})
+
+		postResp, err := c.PostCompactionBundle(context.Background(), CompactionBundleRequest{
+			RepoID:    "repo-1",
+			SessionID: "s1",
+			Spans:     []CompactionSpan{{Text: "ctx"}},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "disabled", postResp.Status)
+
+		stResp, err := c.GetCompactionStats(context.Background(), "repo-1")
+		require.NoError(t, err)
+		assert.False(t, stResp.Enabled)
+
+		rbResp, err := c.RollbackCompaction(context.Background(), "repo-1", false)
+		require.NoError(t, err)
+		assert.Equal(t, "disabled", rbResp.Status)
+
+		// Shared circuit breaker must still be closed so GetStats dials the engine.
+		ngramStats, err := c.GetStats(context.Background(), "repo-1")
+		require.NoError(t, err)
+		assert.True(t, ngramStats.Connected)
+		assert.Equal(t, int32(1), statsCalls.Load())
+	})
+
+	t.Run("compaction endpoints and PrewarmRequest session/scope serialize cleanly", func(t *testing.T) {
+		var gotPrewarm map[string]any
+		var gotBundle CompactionBundleRequest
+		var gotStatsRepo string
+		var gotRollback map[string]any
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == "/admin/api/ngram/prewarm":
+				require.NoError(t, json.NewDecoder(r.Body).Decode(&gotPrewarm))
+				_, _ = w.Write([]byte(`{"status":"ok","entries_added":1}`))
+			case r.Method == http.MethodPost && r.URL.Path == "/admin/api/draft/compaction":
+				require.NoError(t, json.NewDecoder(r.Body).Decode(&gotBundle))
+				_, _ = w.Write([]byte(`{"status":"ok","repo_id":"repo-1","session_id":"sess-9","vocab_key":"vk1","spans_ingested":1,"tokens_ingested":12,"overlay_tokens":12,"active_overlays":1}`))
+			case r.Method == http.MethodGet && r.URL.Path == "/admin/api/draft/compaction/stats":
+				gotStatsRepo = r.URL.Query().Get("repo_id")
+				_, _ = w.Write([]byte(`{"enabled":true,"tier2_enabled":true,"scope":"session","active_overlays":1,"totals":{"spans":4}}`))
+			case r.Method == http.MethodPost && r.URL.Path == "/admin/api/draft/compaction/rollback":
+				require.NoError(t, json.NewDecoder(r.Body).Decode(&gotRollback))
+				_, _ = w.Write([]byte(`{"status":"ok","repo_id":"repo-1","detached":true,"spool_cleared":true}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		c := New(Config{Enabled: true, BaseURL: srv.URL, Timeout: time.Second})
+		_, err := c.Prewarm(context.Background(), PrewarmRequest{
+			RepoID:    "repo-1",
+			SessionID: "sess-9",
+			Scope:     "session",
+			Texts:     []string{"func demo() {}"},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "sess-9", gotPrewarm["session_id"])
+		assert.Equal(t, "session", gotPrewarm["scope"])
+
+		bResp, err := c.PostCompactionBundle(context.Background(), CompactionBundleRequest{
+			RepoID:    "repo-1",
+			SessionID: "sess-9",
+			VocabKey:  "vk1",
+			Model:     "qwen",
+			Trigger:   "handoff",
+			Spans:     []CompactionSpan{{Text: "func demo() {}", SourceKind: "file", Weight: 2, FilePathHash: "deadbeef"}},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "ok", bResp.Status)
+		assert.Equal(t, 12, bResp.TokensIngested)
+		assert.Equal(t, "handoff", gotBundle.Trigger)
+		require.Len(t, gotBundle.Spans, 1)
+		assert.Equal(t, "deadbeef", gotBundle.Spans[0].FilePathHash)
+
+		sResp, err := c.GetCompactionStats(context.Background(), "repo-1")
+		require.NoError(t, err)
+		assert.True(t, sResp.Enabled)
+		assert.True(t, sResp.Tier2Enabled)
+		assert.Equal(t, "session", sResp.Scope)
+		assert.Equal(t, "repo-1", gotStatsRepo)
+
+		rResp, err := c.RollbackCompaction(context.Background(), "repo-1", true)
+		require.NoError(t, err)
+		assert.Equal(t, "ok", rResp.Status)
+		assert.True(t, rResp.Detached)
+		assert.True(t, rResp.SpoolCleared)
+		assert.Equal(t, "repo-1", gotRollback["repo_id"])
+		assert.Equal(t, true, gotRollback["clear_spool"])
 	})
 }

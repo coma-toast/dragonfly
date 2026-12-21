@@ -258,3 +258,25 @@ func TestAllReturnsCopy(t *testing.T) {
 	assert.Equal(t, "handoff", registry[0].Tools[0])
 	assert.Equal(t, "claim", registry[2].Actions["scratchpad"][0])
 }
+
+func TestCompactionDraftFlagsDefaultOff(t *testing.T) {
+	setup(t)
+	assert.False(t, Enabled(KeyCompactionDraftPrewarm))
+	assert.False(t, Enabled(KeyCompactionDraftTier2))
+
+	stPrewarm := stateOf(t, KeyCompactionDraftPrewarm)
+	assert.Equal(t, "DRAGONFLY_COMPACTION_DRAFT_PREWARM", stPrewarm.Env)
+	assert.False(t, stPrewarm.Default)
+	assert.Contains(t, stPrewarm.Description, "Tier 1b")
+
+	stTier2 := stateOf(t, KeyCompactionDraftTier2)
+	assert.Equal(t, "DRAGONFLY_COMPACTION_DRAFT_TIER2", stTier2.Env)
+	assert.False(t, stTier2.Default)
+	assert.Contains(t, stTier2.Description, "Tier 2")
+
+	t.Setenv("DRAGONFLY_COMPACTION_DRAFT_PREWARM", "true")
+	t.Setenv("DRAGONFLY_COMPACTION_DRAFT_TIER2", "true")
+	Reload()
+	assert.True(t, Enabled(KeyCompactionDraftPrewarm))
+	assert.True(t, Enabled(KeyCompactionDraftTier2))
+}

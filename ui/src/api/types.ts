@@ -1529,7 +1529,13 @@ export interface EngineComparison {
   mtp_head_accepted?: number
   mtp_head_accept_rate?: number
   mtp_head_avg_per_cycle?: number
+  session_suffix_cycles?: number
+  session_suffix_drafted?: number
+  session_suffix_accepted?: number
+  session_suffix_accept_rate?: number
+  session_suffix_avg_per_cycle?: number
   delta_tok_per_cycle_vs_mtp?: number
+  delta_session_tok_per_cycle_vs_mtp?: number
   net_tokens_vs_mtp?: number
   verdict?: 'helping' | 'neutral' | 'overhead' | 'warming_up' | string
 }
@@ -1624,6 +1630,13 @@ export interface EngineRecentRequest {
   mtp_head_drafted?: number
   mtp_head_accepted?: number
   mtp_head_avg_per_cycle?: number
+  session_suffix_cycles?: number
+  session_suffix_drafted?: number
+  session_suffix_accepted?: number
+  session_suffix_full_accepts?: number
+  session_suffix_accept_rate?: number
+  session_suffix_token_share?: number
+  delta_session_tok_per_cycle_vs_mtp?: number
   delta_tok_per_cycle_vs_mtp?: number
   net_tokens_vs_mtp?: number
 }
@@ -1688,9 +1701,64 @@ export interface EngineStatsResponse {
   has_api_key?: boolean
   selected_repo_id?: string
   project_repo_id?: string
+  compaction_draft_prewarm?: boolean
+  compaction_draft_tier2?: boolean
   totals?: EngineStatsTotals
   repos?: EngineRepoReport[]
   loaded_vocabs?: Record<string, string>
+  error?: string
+}
+
+export interface CompactionOverlay {
+  repo_id?: string
+  vocab_key?: string
+  session_id?: string
+  token_count?: number
+  span_count?: number
+  ttl_s?: number
+  expires_at?: number
+  cycles?: number
+  drafted_tokens?: number
+  accepted_tokens?: number
+  full_accepts?: number
+  lookups?: number
+  lookup_matches?: number
+  consecutive_misses?: number
+  memory_bytes?: number
+}
+
+export interface CompactionTotals {
+  session_count?: number
+  total_tokens?: number
+  total_memory_bytes?: number
+  cycles?: number
+  drafted_tokens?: number
+  accepted_tokens?: number
+  full_accepts?: number
+  lookups?: number
+  lookup_matches?: number
+}
+
+export interface CompactionTier2Stats {
+  jobs_queued?: number
+  jobs_completed?: number
+  jobs_preempted?: number
+  promotions?: number
+  rollbacks?: number
+  spool_bytes?: number
+}
+
+export interface CompactionStatsResponse {
+  enabled: boolean
+  connected: boolean
+  compaction_draft_prewarm: boolean
+  compaction_draft_tier2: boolean
+  tier2_enabled: boolean
+  scope?: string
+  active_overlays: number
+  overlays?: CompactionOverlay[]
+  totals?: CompactionTotals
+  tier2?: CompactionTier2Stats
   error?: string
 }
 

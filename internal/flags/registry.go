@@ -2,26 +2,28 @@ package flags
 
 // Flag keys double as their settings-table keys.
 const (
-	KeyHandoff              = "feature_handoff"
-	KeyHandoffScratchpad    = "feature_handoff_scratchpad"
-	KeyHandoffClaims        = "feature_handoff_claims"
-	KeyHandoffLiveTrail     = "feature_handoff_live_trail"
-	KeyHandoffHooks         = "feature_handoff_hooks"
-	KeySearchNudge          = "feature_search_nudge"
-	KeyContextEdit          = "feature_context_edit"
-	KeyContextFn            = "feature_context_fn"
-	KeySharedQueryCache     = "feature_shared_query_cache"
-	KeyStableResponses      = "feature_stable_responses"
-	KeyTextFormat           = "feature_text_format"
-	KeyRelevanceFloor       = "feature_relevance_floor"
-	KeyModeV2               = "feature_mode_v2"
-	KeyResultOffload        = "feature_result_offload"
-	KeyMemoryV2             = "feature_memory_v2"
-	KeyDragonflyEngine      = "feature_dragonfly_engine"
-	KeyNgramOptimizer       = "feature_ngram_optimizer"
-	KeyAutoNgramConventions = "feature_auto_ngram_conventions"
-	KeySymbolCodec          = "feature_symbol_codec"
-	handoffChildKeyPrefix   = KeyHandoff + "_"
+	KeyHandoff                = "feature_handoff"
+	KeyHandoffScratchpad      = "feature_handoff_scratchpad"
+	KeyHandoffClaims          = "feature_handoff_claims"
+	KeyHandoffLiveTrail       = "feature_handoff_live_trail"
+	KeyHandoffHooks           = "feature_handoff_hooks"
+	KeySearchNudge            = "feature_search_nudge"
+	KeyContextEdit            = "feature_context_edit"
+	KeyContextFn              = "feature_context_fn"
+	KeySharedQueryCache       = "feature_shared_query_cache"
+	KeyStableResponses        = "feature_stable_responses"
+	KeyTextFormat             = "feature_text_format"
+	KeyRelevanceFloor         = "feature_relevance_floor"
+	KeyModeV2                 = "feature_mode_v2"
+	KeyResultOffload          = "feature_result_offload"
+	KeyMemoryV2               = "feature_memory_v2"
+	KeyDragonflyEngine        = "feature_dragonfly_engine"
+	KeyCompactionDraftPrewarm = "compaction_draft_prewarm"
+	KeyCompactionDraftTier2   = "compaction_draft_tier2"
+	KeyNgramOptimizer         = "feature_ngram_optimizer"
+	KeyAutoNgramConventions   = "feature_auto_ngram_conventions"
+	KeySymbolCodec            = "feature_symbol_codec"
+	handoffChildKeyPrefix     = KeyHandoff + "_"
 )
 
 // registry is the FF-6 flag table. Order is the order State and All report.
@@ -127,6 +129,18 @@ var registry = []Flag{
 		Description: "Optional Dragonfly Engine (oMLX) bridge: enables get_draft_context, live N-gram prewarm pushes, and the Engine dashboard card. Dragonfly works standalone when off.",
 		Default:     false,
 		Tools:       []string{"get_draft_context"},
+	},
+	{
+		Key:         KeyCompactionDraftPrewarm,
+		Env:         "DRAGONFLY_COMPACTION_DRAFT_PREWARM",
+		Description: "Tier 1b compaction/handoff bundle emission: pushes 1.5s-debounced, SHA-256-deduped sanitized spans to Dragonfly Engine. Zero SSD writes during decode; Engine snapshots <= 64 MiB on compaction (< 100 MB/day, negligible SSD wear).",
+		Default:     false,
+	},
+	{
+		Key:         KeyCompactionDraftTier2,
+		Env:         "DRAGONFLY_COMPACTION_DRAFT_TIER2",
+		Description: "Tier 2 idle DFlash distillation staging: stages rejected verify features in a <= 128 MiB/repo (.safetensors, 512 MiB max) ring spool and writes ~8-16 MiB LoRA adapters when idle (~0.5-4 GB/day heavy use; leave off for minimal SSD writes).",
+		Default:     false,
 	},
 	{
 		Key:         KeyNgramOptimizer,

@@ -4,6 +4,7 @@ import type {
   AnalyticsSlowCall,
   ApiError,
   BrowseDirResult,
+  CompactionStatsResponse,
   ContextNoteDetailResponse,
   ContextNoteListParams,
   ContextNoteListResponse,
@@ -485,6 +486,13 @@ export const api = {
       repo_id: repoId ?? '',
       model: model ?? '',
     }),
+  engineCompactionStats: (opts?: { projectPath?: string; repoId?: string }) => {
+    const p = new URLSearchParams()
+    if (opts?.projectPath) p.set('project_path', opts.projectPath)
+    if (opts?.repoId) p.set('repo_id', opts.repoId)
+    const q = p.toString()
+    return get<CompactionStatsResponse>(`/api/engine/compaction/stats${q ? `?${q}` : ''}`)
+  },
   optimizeStatus: () => get<import('./types').OptStatusResponse>('/api/optimize/status'),
   optimizeAnalyze: (projectPath: string, opts?: { scope?: string; includeExported?: boolean }) =>
     post<import('./types').OptAnalyzeResponse>('/api/optimize/analyze', {

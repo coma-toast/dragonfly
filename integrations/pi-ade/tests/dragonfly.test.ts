@@ -46,13 +46,15 @@ const requestCounts = {
   decode: 0,
   snapshot: 0,
   stats: 0,
-  mcp: 0
+  mcp: 0,
+  compaction: 0
 };
 
 const lastRequests = {
   encodeBody: null as any,
   decodeBody: null as any,
-  mcpBody: null as any
+  mcpBody: null as any,
+  compactionBody: null as any
 };
 
 const mockConfig = {
@@ -62,7 +64,8 @@ const mockConfig = {
   decodeStatus: 200,
   snapshotStatus: 200,
   statsStatus: 200,
-  mcpStatus: 200
+  mcpStatus: 200,
+  compactionStatus: 200
 };
 
 before(async () => {
@@ -127,6 +130,14 @@ before(async () => {
           active_sessions: 1,
           total_entries: 10,
           total_tokens_saved: 100
+        }));
+      } else if (path === "/api/engine/compaction") {
+        requestCounts.compaction++;
+        lastRequests.compactionBody = JSON.parse(body);
+        res.writeHead(mockConfig.compactionStatus, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({
+          status: mockConfig.compactionStatus === 200 ? "ok" : "error",
+          spans_ingested: Array.isArray(lastRequests.compactionBody?.spans) ? lastRequests.compactionBody.spans.length : 0
         }));
       } else if (path === "/mcp") {
         requestCounts.mcp++;
@@ -552,6 +563,8 @@ describe("Cache Stability & Compaction", () => {
 
   it("should handle session_before_compact", async () => {
     mockConfig.mcpMode = "json";
+    mockConfig.compactionStatus = 200;
+    const beforeCompactionCount = requestCounts.compaction;
     const client = new DragonflyClient({ baseUrl: mockUrls.base, mcpUrl: mockUrls.mcp });
     const state = createCacheCompactionState();
     state.memoryFetched = true;
@@ -575,6 +588,47 @@ describe("Cache Stability & Compaction", () => {
     assert.ok(res.compaction.summary.includes("Full archive: [ctx_123]"));
     assert.deepEqual(lastRequests.mcpBody.params.arguments.tags, ["dragonfly-pi", "compaction"]);
     assert.equal(res.compaction.firstKeptEntryId, "e10");
+
+    // Wait briefly for fire-and-forget POST /api/engine/compaction
+    for (let i = 0; i < 40 && requestCounts.compaction === beforeCompactionCount; i++) {
+      await new Promise(r => setTimeout(r, 10));
+    }
+    assert.equal(requestCounts.compaction, beforeCompactionCount + 1);
+    assert.equal(lastRequests.compactionBody.trigger, "compact");
+    assert.deepEqual(lastRequests.compactionBody.spans, [
+      { text: "user: Check [ctx_123]", rel_path: "", source_kind: "message", weight: 1 },
+      { text: "a.ts", rel_path: "a.ts", source_kind: "read_file", weight: 1 },
+      { text: "b.ts", rel_path: "b.ts", source_kind: "modified_file", weight: 2 }
+    ]);
+  });
+
+  it("should ignore non-2xx errors from /api/engine/compaction in handleSessionBeforeCompact", async () => {
+    mockConfig.mcpMode = "json";
+    mockConfig.compactionStatus = 503;
+    const beforeCompactionCount = requestCounts.compaction;
+    const client = new DragonflyClient({ baseUrl: mockUrls.base, mcpUrl: mockUrls.mcp });
+    const state = createCacheCompactionState();
+
+    const res = await handleSessionBeforeCompact(
+      {
+        preparation: {
+          firstKeptEntryId: "e11",
+          messagesToSummarize: [{ role: "assistant", content: "summary" }],
+          tokensBefore: 500,
+          fileOps: { modifiedFiles: ["c.ts"] }
+        }
+      },
+      client,
+      state
+    );
+
+    assert.ok(res);
+    assert.equal(res.compaction.firstKeptEntryId, "e11");
+    for (let i = 0; i < 40 && requestCounts.compaction === beforeCompactionCount; i++) {
+      await new Promise(r => setTimeout(r, 10));
+    }
+    assert.equal(requestCounts.compaction, beforeCompactionCount + 1);
+    mockConfig.compactionStatus = 200;
   });
 
   it("should fail open in handleSessionBeforeCompact if offline", async () => {
@@ -587,7 +641,12 @@ describe("Cache Stability & Compaction", () => {
 
     const res = await handleSessionBeforeCompact(
       {
-        preparation: { firstKeptEntryId: "e1", tokensBefore: 100 }
+        preparation: {
+          firstKeptEntryId: "e1",
+          tokensBefore: 100,
+          messagesToSummarize: [{ role: "user", content: "offline" }],
+          fileOps: { readFiles: ["x.ts"], modifiedFiles: ["y.ts"] }
+        }
       },
       client,
       state

@@ -1,7 +1,10 @@
 package dashboard
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -12,16 +15,22 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/coma-toast/dragonfly/internal/contextnotes"
 	"github.com/coma-toast/dragonfly/internal/db"
+	"github.com/coma-toast/dragonfly/internal/engineclient"
 	"github.com/coma-toast/dragonfly/internal/flags"
+	"github.com/coma-toast/dragonfly/internal/handoff"
 	"github.com/coma-toast/dragonfly/internal/indexer"
+	"github.com/coma-toast/dragonfly/internal/mcp"
 	"github.com/coma-toast/dragonfly/internal/trail"
+	"github.com/coma-toast/dragonfly/internal/watcher"
 )
 
 // No t.Parallel: mutates db globals, flags snapshot, and engine prewarm hook state.
@@ -432,4 +441,568 @@ func TestEngineAutofillFallbackWhenSettingsAbsent(t *testing.T) {
 	det := detectLocalEngineWith(context.Background(), zeroPortSettings, fallbackSrv.URL)
 	assert.True(t, det.Detected)
 	assert.Equal(t, "http://127.0.0.1:8000", det.EngineURL)
+}
+
+func TestSanitizeCompactionSpans(t *testing.T) {
+	resetCompactionDedupForTest()
+	defer resetCompactionDedupForTest()
+
+	projDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(projDir, ".gitignore"), []byte("ignored_dir/\n"), 0o644))
+
+	const openAIKey = "sk-live-1234567890abcdefghijklmnop"
+	const jwtTok = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature12345"
+	oversized := strings.Repeat("a", 256*1024+1)
+
+	rawSpans := []RawCompactionSpan{
+		{RelPath: ".env", Text: "FOO=bar", SourceKind: "file", Weight: 1},
+		{RelPath: "certs/server.pem", Text: "PEM DATA", SourceKind: "file", Weight: 1},
+		{RelPath: "ignored_dir/data.go", Text: "package ignored", SourceKind: "file", Weight: 1},
+		{RelPath: "bin/blob.dat", Text: "abc\x00def", SourceKind: "file", Weight: 1},
+		{RelPath: "huge/file.txt", Text: oversized, SourceKind: "file", Weight: 1},
+		{RelPath: "pkg/auth.go", Text: "key := \"" + openAIKey + "\"\ntok := \"" + jwtTok + "\"", SourceKind: "file", Weight: 2},
+		// Duplicate of the redacted span above for same (session, repo): must be skipped.
+		{RelPath: "pkg/auth.go", Text: "key := \"" + openAIKey + "\"\ntok := \"" + jwtTok + "\"", SourceKind: "file", Weight: 2},
+	}
+
+	got := SanitizeCompactionSpans(projDir, "sess-1", "repo-1", rawSpans)
+	require.Len(t, got, 1)
+
+	expectedSum := sha256.Sum256([]byte("pkg/auth.go"))
+	expectedHash := hex.EncodeToString(expectedSum[:])[:8]
+
+	assert.Equal(t, expectedHash, got[0].FilePathHash)
+	assert.NotContains(t, got[0].FilePathHash, "pkg/auth.go")
+	assert.NotContains(t, got[0].Text, openAIKey)
+	assert.NotContains(t, got[0].Text, jwtTok)
+	assert.Contains(t, got[0].Text, "[REDACTED:api_key]")
+	assert.Contains(t, got[0].Text, "[REDACTED:jwt]")
+
+	// Same text under a different session is not deduplicated.
+	gotOtherSess := SanitizeCompactionSpans(projDir, "sess-2", "repo-1", []RawCompactionSpan{
+		{RelPath: "pkg/auth.go", Text: "plain safe text", SourceKind: "file", Weight: 1},
+	})
+	require.Len(t, gotOtherSess, 1)
+
+	// Resetting dedup allows the exact same span again.
+	resetCompactionDedupForTest()
+	gotAfterReset := SanitizeCompactionSpans(projDir, "sess-1", "repo-1", []RawCompactionSpan{
+		{RelPath: "pkg/auth.go", Text: "key := \"" + openAIKey + "\"\ntok := \"" + jwtTok + "\"", SourceKind: "file", Weight: 2},
+	})
+	require.Len(t, gotAfterReset, 1)
+
+	// Bounded 1024-entry LRU evicts the oldest entry after 1024 additional distinct spans.
+	resetCompactionDedupForTest()
+	require.Len(t, SanitizeCompactionSpans(projDir, "sess-lru", "repo-1", []RawCompactionSpan{
+		{RelPath: "pkg/first.go", Text: "first-lru-entry", SourceKind: "file", Weight: 1},
+	}), 1)
+	batch := make([]RawCompactionSpan, 1024)
+	for i := 0; i < 1024; i++ {
+		batch[i] = RawCompactionSpan{RelPath: "pkg/fill.go", Text: fmt.Sprintf("fill-%d", i), SourceKind: "file", Weight: 1}
+	}
+	require.Len(t, SanitizeCompactionSpans(projDir, "sess-lru", "repo-1", batch), 1024)
+	require.Len(t, SanitizeCompactionSpans(projDir, "sess-lru", "repo-1", []RawCompactionSpan{
+		{RelPath: "pkg/first.go", Text: "first-lru-entry", SourceKind: "file", Weight: 1},
+	}), 1)
+}
+
+func TestCompactionEmissionGatingDebounceAndProxyEndpoints(t *testing.T) {
+	h := setupFlagsAPI(t)
+	resetCompactionDedupForTest()
+	defer resetCompactionDedupForTest()
+
+	var engineCalls atomic.Int32
+	var mu sync.Mutex
+	var capturedBundles []engineclient.CompactionBundleRequest
+	var engineOffline atomic.Bool
+
+	var capturedStatsRepos []string
+	mockEngine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if engineOffline.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/admin/api/draft/compaction":
+			engineCalls.Add(1)
+			var req engineclient.CompactionBundleRequest
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+			mu.Lock()
+			capturedBundles = append(capturedBundles, req)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status":          "ok",
+				"repo_id":         req.RepoID,
+				"session_id":      req.SessionID,
+				"spans_ingested":  len(req.Spans),
+				"tokens_ingested": 24,
+				"overlay_tokens":  24,
+				"active_overlays": 1,
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/admin/api/draft/compaction/stats":
+			engineCalls.Add(1)
+			mu.Lock()
+			capturedStatsRepos = append(capturedStatsRepos, r.URL.Query().Get("repo_id"))
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"enabled":         true,
+				"tier2_enabled":   true,
+				"scope":           "session",
+				"active_overlays": 1,
+				"totals":          map[string]any{"spans": 3},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/admin/api/draft/compaction/rollback":
+			engineCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status":        "ok",
+				"repo_id":       "demo",
+				"detached":      true,
+				"spool_cleared": true,
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/admin/api/ngram/stats":
+			_ = json.NewEncoder(w).Encode(map[string]any{"enabled": true, "mode": "dynamic"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockEngine.Close()
+
+	require.NoError(t, db.SetSetting("dragonfly_engine_url", mockEngine.URL))
+	projDir := t.TempDir()
+
+	// 1. Invalid JSON returns 400; flags off -> zero HTTP calls from EmitCompactionBundle, ScheduleCompactionBundle, and POST /api/engine/compaction.
+	reqBad := httptest.NewRequest(http.MethodPost, "/api/engine/compaction", strings.NewReader(`{not-json`))
+	reqBad.Host = "127.0.0.1:7830"
+	recBad := httptest.NewRecorder()
+	h.ServeHTTP(recBad, reqBad)
+	require.Equal(t, http.StatusBadRequest, recBad.Code)
+
+	restoreDebounce := setCompactionDebounceForTest(20 * time.Millisecond)
+	defer restoreDebounce()
+
+	err := EmitCompactionBundle(context.Background(), projDir, "s-off", "handoff", []RawCompactionSpan{
+		{RelPath: "main.go", Text: "package main", SourceKind: "file", Weight: 1},
+	})
+	require.NoError(t, err)
+	ScheduleCompactionBundle(projDir, "s-off", "handoff", []RawCompactionSpan{
+		{RelPath: "main.go", Text: "package main", SourceKind: "file", Weight: 1},
+	})
+	time.Sleep(50 * time.Millisecond)
+
+	reqOff := httptest.NewRequest(http.MethodPost, "/api/engine/compaction", strings.NewReader(`{"project_path":`+mustJSON(t, projDir)+`,"session_id":"s-off","spans":[{"rel_path":"main.go","text":"package main"}]}`))
+	reqOff.Host = "127.0.0.1:7830"
+	recOff := httptest.NewRecorder()
+	h.ServeHTTP(recOff, reqOff)
+	require.Equal(t, http.StatusOK, recOff.Code)
+	assert.Contains(t, recOff.Body.String(), `"enabled":false`)
+	assert.Contains(t, recOff.Body.String(), `"connected":false`)
+
+	// Enable engine flag only, prewarm flag still off -> still zero HTTP calls.
+	require.NoError(t, db.SetSetting(flags.KeyDragonflyEngine, "true"))
+	flags.Reload()
+	err = EmitCompactionBundle(context.Background(), projDir, "s-off2", "handoff", []RawCompactionSpan{
+		{RelPath: "main.go", Text: "package main", SourceKind: "file", Weight: 1},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, int32(0), engineCalls.Load())
+
+	// 2. Enable both KeyDragonflyEngine and KeyCompactionDraftPrewarm -> burst coalesces to 1 call.
+	require.NoError(t, db.SetSetting(flags.KeyCompactionDraftPrewarm, "true"))
+	require.NoError(t, db.SetSetting(flags.KeyCompactionDraftTier2, "true"))
+	flags.Reload()
+
+	ScheduleCompactionBundle(projDir, "s-burst", "compaction", []RawCompactionSpan{
+		{RelPath: "a.go", Text: "func first() {}", SourceKind: "file", Weight: 1},
+	})
+	ScheduleCompactionBundle(projDir, "s-burst", "compaction", []RawCompactionSpan{
+		{RelPath: "b.go", Text: "func second() {}", SourceKind: "file", Weight: 1},
+	})
+
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(capturedBundles) == 1
+	}, 2*time.Second, 10*time.Millisecond)
+	mu.Lock()
+	assert.Len(t, capturedBundles[0].Spans, 2)
+	mu.Unlock()
+
+	// 3. Dashboard endpoints: /api/engine/stats includes new flags; /api/engine/compaction, /stats, /rollback proxy cleanly.
+	reqStats := httptest.NewRequest(http.MethodGet, "/api/engine/stats", nil)
+	reqStats.Host = "127.0.0.1:7830"
+	recStats := httptest.NewRecorder()
+	h.ServeHTTP(recStats, reqStats)
+	require.Equal(t, http.StatusOK, recStats.Code)
+	var engStats engineStatsAPIResponse
+	require.NoError(t, json.Unmarshal(recStats.Body.Bytes(), &engStats))
+	assert.True(t, engStats.CompactionDraftPrewarm)
+	assert.True(t, engStats.CompactionDraftTier2)
+
+	reqCStatsAll := httptest.NewRequest(http.MethodGet, "/api/engine/compaction/stats?project_path="+url.QueryEscape(projDir), nil)
+	reqCStatsAll.Host = "127.0.0.1:7830"
+	recCStatsAll := httptest.NewRecorder()
+	h.ServeHTTP(recCStatsAll, reqCStatsAll)
+	require.Equal(t, http.StatusOK, recCStatsAll.Code)
+
+	reqCStats := httptest.NewRequest(http.MethodGet, "/api/engine/compaction/stats?repo_id=demo", nil)
+	reqCStats.Host = "127.0.0.1:7830"
+	recCStats := httptest.NewRecorder()
+	h.ServeHTTP(recCStats, reqCStats)
+	require.Equal(t, http.StatusOK, recCStats.Code)
+	assert.Contains(t, recCStats.Body.String(), `"compaction_draft_prewarm":true`)
+	assert.Contains(t, recCStats.Body.String(), `"compaction_draft_tier2":true`)
+	mu.Lock()
+	assert.Equal(t, []string{"", "demo"}, capturedStatsRepos)
+	mu.Unlock()
+
+	reqRollback := httptest.NewRequest(http.MethodPost, "/api/engine/compaction/rollback", strings.NewReader(`{"repo_id":"demo","clear_spool":true}`))
+	reqRollback.Host = "127.0.0.1:7830"
+	recRollback := httptest.NewRecorder()
+	h.ServeHTTP(recRollback, reqRollback)
+	require.Equal(t, http.StatusOK, recRollback.Code)
+	assert.Contains(t, recRollback.Body.String(), `"detached":true`)
+
+	// 4. Offline engine fails open cleanly.
+	engineOffline.Store(true)
+	err = EmitCompactionBundle(context.Background(), projDir, "s-offline", "compaction", []RawCompactionSpan{
+		{RelPath: "c.go", Text: "func offlineSafe() {}", SourceKind: "file", Weight: 1},
+	})
+	require.NoError(t, err)
+
+	reqOffline := httptest.NewRequest(http.MethodPost, "/api/engine/compaction", strings.NewReader(`{"project_path":`+mustJSON(t, projDir)+`,"session_id":"s-offline2","spans":[{"rel_path":"d.go","text":"func d() {}"}]}`))
+	reqOffline.Host = "127.0.0.1:7830"
+	recOffline := httptest.NewRecorder()
+	h.ServeHTTP(recOffline, reqOffline)
+	require.Equal(t, http.StatusOK, recOffline.Code)
+	assert.Contains(t, recOffline.Body.String(), `"connected":false`)
+}
+
+func TestCompactionBundleHooksEndToEnd(t *testing.T) {
+	h := setupFlagsAPI(t)
+	t.Cleanup(watcher.StopAll)
+	resetCompactionDedupForTest()
+	defer resetCompactionDedupForTest()
+	restoreDebounce := setCompactionDebounceForTest(20 * time.Millisecond)
+	defer restoreDebounce()
+
+	origMCPCfg := mcp.GetConfig()
+	mcp.SetConfig(mcp.ServerConfig{ActiveTier: mcp.TierComplete})
+	t.Cleanup(func() { mcp.SetConfig(origMCPCfg) })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	hs := handoff.New(ctx, nil)
+	t.Cleanup(func() {
+		contextnotes.SetCompactionHook(nil)
+		handoff.SetCompactionHook(nil)
+		mcp.SetCompactionHook(nil)
+	})
+	RegisterCompactionBundleHooks()
+
+	var engineCalls atomic.Int32
+	var engineOffline atomic.Bool
+	var mu sync.Mutex
+	var captured []engineclient.CompactionBundleRequest
+
+	mockEngine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if engineOffline.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if r.Method == http.MethodPost && r.URL.Path == "/admin/api/draft/compaction" {
+			engineCalls.Add(1)
+			var req engineclient.CompactionBundleRequest
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+			mu.Lock()
+			captured = append(captured, req)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status":          "ok",
+				"repo_id":         req.RepoID,
+				"session_id":      req.SessionID,
+				"spans_ingested":  len(req.Spans),
+				"tokens_ingested": 32,
+				"overlay_tokens":  32,
+				"active_overlays": 1,
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer mockEngine.Close()
+
+	require.NoError(t, db.SetSetting("dragonfly_engine_url", mockEngine.URL))
+
+	projDir, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(projDir, ".gitignore"), []byte("ignored_dir/\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(projDir, ".env"), []byte("DB_PASS=supersecret\n"), 0o644))
+	require.NoError(t, os.MkdirAll(filepath.Join(projDir, "svc"), 0o755))
+	authPath := filepath.Join(projDir, "svc", "auth.go")
+	require.NoError(t, os.WriteFile(authPath, []byte("package svc\n\nfunc VerifyToken(tok string) bool {\n\treturn len(tok) > 0\n}\n"), 0o644))
+	_, _, _, err = indexer.IndexFile(authPath, projDir)
+	require.NoError(t, err)
+
+	const openAIKey = "sk-live-1234567890abcdefghijklmnop"
+	const jwtTok = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature12345"
+
+	mcpHandler := mcp.NewHandler()
+	callStoreContext := func(sess, content, label, kind string, tags any) {
+		t.Helper()
+		args := map[string]any{
+			"session_id":   sess,
+			"content":      content,
+			"label":        label,
+			"project_path": projDir,
+		}
+		if kind != "" {
+			args["kind"] = kind
+		}
+		if tags != nil {
+			args["tags"] = tags
+		}
+		body, err := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params":  map[string]any{"name": "store_context", "arguments": args},
+		})
+		require.NoError(t, err)
+		req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		mcpHandler.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code)
+	}
+
+	// 1. Flags off -> zero HTTP calls across all hook sources and mock pi-ade payload.
+	callStoreContext("sess-off-mcp", "off mcp content", "off-mcp", "", nil)
+	_, err = contextnotes.StoreOffload("sess-off-offload", projDir, "off offload content", "get_file_context", map[string]any{"file": "svc/auth.go"}, "svc/auth.go")
+	require.NoError(t, err)
+	offNote, err := contextnotes.Store("sess-off-edit", "line1\nline2 remove me for tokens\nline3", "off-edit", projDir, nil, "", nil, nil)
+	require.NoError(t, err)
+	_, err = contextnotes.Edit(contextnotes.EditInput{Action: contextnotes.EditDelete, Ref: offNote.Ref, StartLine: 2, EndLine: 2}, nil)
+	require.NoError(t, err)
+
+	hOff, err := hs.Create(ctx, handoff.CreateRequest{
+		SessionID:   "parent-off",
+		ProjectPath: projDir,
+		Brief:       "off brief",
+		Pointers:    []handoff.PointerInput{{Key: "svc/auth.go|VerifyToken", Note: "auth check"}},
+	})
+	require.NoError(t, err)
+	oOff, err := hs.Open(ctx, handoff.OpenRequest{Handoff: hOff.Ref, ProjectPath: projDir})
+	require.NoError(t, err)
+	_, err = hs.Complete(ctx, handoff.CompleteRequest{SessionID: oOff.SessionID, ProjectPath: projDir, Content: "off complete content"})
+	require.NoError(t, err)
+
+	piPayload := map[string]any{
+		"project_path": projDir,
+		"session_id":   "sess-pi-compact",
+		"trigger":      "compact",
+		"spans": []RawCompactionSpan{
+			{RelPath: "", Text: "user: check " + openAIKey, SourceKind: "message", Weight: 1},
+			{RelPath: ".env", Text: "DB_PASS=supersecret", SourceKind: "read_file", Weight: 1},
+			{RelPath: "svc/auth.go", Text: "VerifyToken jwt=" + jwtTok, SourceKind: "modified_file", Weight: 2},
+		},
+	}
+	piBytes, err := json.Marshal(piPayload)
+	require.NoError(t, err)
+	reqPiOff := httptest.NewRequest(http.MethodPost, "/api/engine/compaction", bytes.NewReader(piBytes))
+	reqPiOff.Host = "127.0.0.1:7830"
+	recPiOff := httptest.NewRecorder()
+	h.ServeHTTP(recPiOff, reqPiOff)
+	require.Equal(t, http.StatusOK, recPiOff.Code)
+	assert.Contains(t, recPiOff.Body.String(), `"enabled":false`)
+
+	time.Sleep(60 * time.Millisecond)
+	assert.Equal(t, int32(0), engineCalls.Load(), "zero engine calls expected while compaction_draft_prewarm is off")
+
+	// 2. Enable feature_dragonfly_engine + compaction_draft_prewarm.
+	require.NoError(t, db.SetSetting(flags.KeyDragonflyEngine, "true"))
+	require.NoError(t, db.SetSetting(flags.KeyCompactionDraftPrewarm, "true"))
+	flags.Reload()
+
+	// 2a. MCP store_context: kv_repair skipped (by kind and by tag); normal store_context emitted & redacted.
+	callStoreContext("sess-kv-skip-kind", "kv archive noise", "kv1", contextnotes.KindKvRepair, nil)
+	callStoreContext("sess-kv-skip-tag", "kv archive tag noise", "kv2", "", []string{contextnotes.TagKvRepair})
+	callStoreContext("sess-mcp-on", "design token="+openAIKey+" jwt="+jwtTok, "auth-design", "", []string{"design"})
+
+	// 2b. StoreOffload: .env skipped, safe path emits with 8-char hash + redaction.
+	_, err = contextnotes.StoreOffload("sess-offload-env", projDir, "DB_PASS=supersecret", "get_file_context", map[string]any{"file": ".env"}, ".env")
+	require.NoError(t, err)
+	_, err = contextnotes.StoreOffload("sess-offload-on", projDir, "offload key="+openAIKey, "get_file_context", map[string]any{"file": "svc/auth.go"}, "svc/auth.go")
+	require.NoError(t, err)
+
+	// 2c. contextnotes.Edit: TokensReclaimed > 0 emits pruned region + retained summary.
+	editNote, err := contextnotes.Store("sess-edit-on",
+		"retained header summary\npruned secret region "+openAIKey+" "+strings.Repeat("padding ", 12)+"\nretained footer",
+		"edit-note", projDir, nil, "", nil, nil)
+	require.NoError(t, err)
+	editRes, err := contextnotes.Edit(contextnotes.EditInput{
+		Action:    contextnotes.EditDelete,
+		Ref:       editNote.Ref,
+		StartLine: 2,
+		EndLine:   2,
+	}, nil)
+	require.NoError(t, err)
+	require.Greater(t, editRes.TokensReclaimed, 0)
+
+	// 2d. Handoff Open (child session_id, weight=2 pointer skeleton/file + weight=1 brief)
+	// and Complete (parent session_id, result content + modified pointer snippets).
+	hOn, err := hs.Create(ctx, handoff.CreateRequest{
+		SessionID:   "parent-on",
+		ProjectPath: projDir,
+		Brief:       "Trace VerifyToken handling",
+		Pointers:    []handoff.PointerInput{{Key: "svc/auth.go|VerifyToken", Note: "verify"}},
+	})
+	require.NoError(t, err)
+	oOn, err := hs.Open(ctx, handoff.OpenRequest{Handoff: hOn.Ref, ProjectPath: projDir})
+	require.NoError(t, err)
+
+	require.NoError(t, os.WriteFile(authPath, []byte("package svc\n\nfunc VerifyToken(tok string) bool {\n\t// updated\n\treturn tok != \"\" && len(tok) > 3\n}\n"), 0o644))
+	_, err = hs.Complete(ctx, handoff.CompleteRequest{
+		SessionID:    oOn.SessionID,
+		ProjectPath:  projDir,
+		Content:      "Updated VerifyToken with jwt=" + jwtTok,
+		Summary:      "Updated VerifyToken",
+		ChangedFiles: []string{"svc/auth.go", ".env"},
+	})
+	require.NoError(t, err)
+
+	// Wait for debounced hook bundles for all active sessions.
+	wantSessions := []string{"sess-mcp-on", "sess-offload-on", "sess-edit-on", string(oOn.SessionID), "parent-on"}
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		seen := map[string]bool{}
+		for _, b := range captured {
+			seen[b.SessionID] = true
+		}
+		for _, s := range wantSessions {
+			if !seen[s] {
+				return false
+			}
+		}
+		return true
+	}, 3*time.Second, 20*time.Millisecond)
+
+	mu.Lock()
+	bySess := map[string]engineclient.CompactionBundleRequest{}
+	for _, b := range captured {
+		bySess[b.SessionID] = b
+		assert.NotContains(t, b.SessionID, "sess-kv-skip")
+		assert.NotEqual(t, "sess-offload-env", b.SessionID)
+	}
+	mu.Unlock()
+
+	expectedAuthSum := sha256.Sum256([]byte("svc/auth.go"))
+	expectedAuthHash := hex.EncodeToString(expectedAuthSum[:])[:8]
+
+	// Assert MCP store_context bundle.
+	mcpBundle := bySess["sess-mcp-on"]
+	require.NotEmpty(t, mcpBundle.Spans)
+	assert.Contains(t, mcpBundle.Spans[0].Text, "[REDACTED:api_key]")
+	assert.Contains(t, mcpBundle.Spans[0].Text, "[REDACTED:jwt]")
+	assert.NotContains(t, mcpBundle.Spans[0].Text, openAIKey)
+	assert.NotContains(t, mcpBundle.Spans[0].Text, jwtTok)
+
+	// Assert StoreOffload bundle.
+	offBundle := bySess["sess-offload-on"]
+	require.Len(t, offBundle.Spans, 1)
+	assert.Equal(t, expectedAuthHash, offBundle.Spans[0].FilePathHash)
+	assert.Contains(t, offBundle.Spans[0].Text, "[REDACTED:api_key]")
+	assert.NotContains(t, offBundle.Spans[0].Text, openAIKey)
+
+	// Assert Edit bundle includes pruned region + retained summary.
+	editBundle := bySess["sess-edit-on"]
+	var editJoined []string
+	for _, sp := range editBundle.Spans {
+		editJoined = append(editJoined, sp.Text)
+		assert.NotContains(t, sp.Text, openAIKey)
+	}
+	editAll := strings.Join(editJoined, "\n")
+	assert.Contains(t, editAll, "pruned secret region")
+	assert.Contains(t, editAll, "[REDACTED:api_key]")
+	assert.Contains(t, editAll, "retained header summary")
+
+	// Assert handoff.Open child bundle (weight=2 pointer + weight=1 brief).
+	openBundle := bySess[string(oOn.SessionID)]
+	var sawPtrW2, sawBriefW1 bool
+	for _, sp := range openBundle.Spans {
+		if sp.Weight == 2 && strings.Contains(sp.Text, "VerifyToken") {
+			sawPtrW2 = true
+			assert.Equal(t, expectedAuthHash, sp.FilePathHash)
+		}
+		if sp.Weight == 1 && strings.Contains(sp.Text, "Trace VerifyToken handling") {
+			sawBriefW1 = true
+		}
+	}
+	assert.True(t, sawPtrW2, "expected weight=2 pointer span for child session")
+	assert.True(t, sawBriefW1, "expected weight=1 brief span for child session")
+
+	// Assert handoff.Complete parent bundle (result content + modified pointer snippet, .env stripped).
+	completeBundle := bySess["parent-on"]
+	var sawResult, sawModifiedPtr bool
+	for _, sp := range completeBundle.Spans {
+		assert.NotContains(t, sp.Text, jwtTok)
+		assert.NotContains(t, sp.Text, "supersecret")
+		if strings.Contains(sp.Text, "Updated VerifyToken") && strings.Contains(sp.Text, "[REDACTED:jwt]") {
+			sawResult = true
+		}
+		if sp.FilePathHash == expectedAuthHash && strings.Contains(sp.Text, "len(tok) > 3") {
+			sawModifiedPtr = true
+		}
+	}
+	assert.True(t, sawResult, "expected redacted result content for parent session")
+	assert.True(t, sawModifiedPtr, "expected modified pointer snippet for parent session")
+
+	// 2e. Mock handleSessionBeforeCompact payload -> .env stripped, sk-live & JWT redacted, SHA-256 deduped.
+	reqPiOn := httptest.NewRequest(http.MethodPost, "/api/engine/compaction", bytes.NewReader(piBytes))
+	reqPiOn.Host = "127.0.0.1:7830"
+	recPiOn := httptest.NewRecorder()
+	h.ServeHTTP(recPiOn, reqPiOn)
+	require.Equal(t, http.StatusOK, recPiOn.Code)
+	var piResp engineCompactionAPIResponse
+	require.NoError(t, json.Unmarshal(recPiOn.Body.Bytes(), &piResp))
+	assert.Equal(t, "ok", piResp.Status)
+	assert.Equal(t, 2, piResp.SpansIngested)
+
+	mu.Lock()
+	lastPi := captured[len(captured)-1]
+	mu.Unlock()
+	assert.Equal(t, "compact", lastPi.Trigger)
+	require.Len(t, lastPi.Spans, 2)
+	assert.Equal(t, 1, lastPi.Spans[0].Weight)
+	assert.Contains(t, lastPi.Spans[0].Text, "[REDACTED:api_key]")
+	assert.NotContains(t, lastPi.Spans[0].Text, openAIKey)
+	assert.Equal(t, 2, lastPi.Spans[1].Weight)
+	assert.Equal(t, expectedAuthHash, lastPi.Spans[1].FilePathHash)
+	assert.Contains(t, lastPi.Spans[1].Text, "[REDACTED:jwt]")
+	assert.NotContains(t, lastPi.Spans[1].Text, jwtTok)
+
+	// Repeat exact same pi-ade payload -> SHA-256 dedup produces empty status and zero new engine calls.
+	beforeDedup := engineCalls.Load()
+	reqPiDup := httptest.NewRequest(http.MethodPost, "/api/engine/compaction", bytes.NewReader(piBytes))
+	reqPiDup.Host = "127.0.0.1:7830"
+	recPiDup := httptest.NewRecorder()
+	h.ServeHTTP(recPiDup, reqPiDup)
+	require.Equal(t, http.StatusOK, recPiDup.Code)
+	assert.Contains(t, recPiDup.Body.String(), `"status":"empty"`)
+	assert.Equal(t, beforeDedup, engineCalls.Load())
+
+	// 3. Offline engine fails open across hooks and endpoint.
+	engineOffline.Store(true)
+	_, err = contextnotes.StoreOffload("sess-offline-hook", projDir, "safe offline offload", "get_file_context", map[string]any{"file": "svc/auth.go"}, "svc/auth.go")
+	require.NoError(t, err)
+	time.Sleep(60 * time.Millisecond)
+
+	reqPiOffline := httptest.NewRequest(http.MethodPost, "/api/engine/compaction", strings.NewReader(`{"project_path":`+mustJSON(t, projDir)+`,"session_id":"sess-pi-offline","trigger":"compact","spans":[{"rel_path":"svc/auth.go","text":"func offlinePi() {}","weight":1}]}`))
+	reqPiOffline.Host = "127.0.0.1:7830"
+	recPiOffline := httptest.NewRecorder()
+	h.ServeHTTP(recPiOffline, reqPiOffline)
+	require.Equal(t, http.StatusOK, recPiOffline.Code)
+	assert.Contains(t, recPiOffline.Body.String(), `"connected":false`)
 }

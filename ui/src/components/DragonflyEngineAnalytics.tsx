@@ -39,13 +39,19 @@ import {
 } from 'recharts'
 import { api } from '../api/client'
 import type {
+  CompactionStatsResponse,
   EngineRecentRequest,
   EngineRepoReport,
   EngineStatsResponse,
+  FlagState,
 } from '../api/types'
 import { chartColors } from '../lib/chartColors'
 
 type TimelineMetric = 'tps' | 'accept' | 'ttft'
+type CompactionFlagKey = 'compaction_draft_prewarm' | 'compaction_draft_tier2'
+
+const COMPACTION_PREWARM_FLAG: CompactionFlagKey = 'compaction_draft_prewarm'
+const COMPACTION_TIER2_FLAG: CompactionFlagKey = 'compaction_draft_tier2'
 
 function pct(v?: number): string {
   return `${((v ?? 0) * 100).toFixed(1)}%`
@@ -108,6 +114,9 @@ export function DragonflyEngineAnalytics({
 }) {
   const theme = useTheme()
   const [stats, setStats] = useState<EngineStatsResponse | null>(initialStats ?? null)
+  const [compactionStats, setCompactionStats] = useState<CompactionStatsResponse | null>(null)
+  const [flags, setFlags] = useState<FlagState[] | null>(null)
+  const [flagPending, setFlagPending] = useState(false)
   const [loading, setLoading] = useState(!initialStats)
   const [selectedRepo, setSelectedRepo] = useState<string>(initialStats?.selected_repo_id ?? '')
   const [repoPinnedByUser, setRepoPinnedByUser] = useState(false)
@@ -117,10 +126,31 @@ export function DragonflyEngineAnalytics({
   const [busyAction, setBusyAction] = useState<'prewarm' | 'reset' | null>(null)
   const [resetOpen, setResetOpen] = useState(false)
 
+  const loadCompactionAndFlags = useCallback(
+    async (repoId?: string) => {
+      const [nextCompaction, nextFlags] = await Promise.all([
+        api.engineCompactionStats({ projectPath, repoId: repoId || undefined }).catch(() => null),
+        api.flags().catch(() => null),
+      ])
+      if (nextCompaction) setCompactionStats(nextCompaction)
+      if (nextFlags?.flags) setFlags(nextFlags.flags)
+    },
+    [projectPath],
+  )
+
   const refresh = useCallback(async () => {
     try {
+      const repoScope = selectedRepo || undefined
+      const compactionReq = api.engineCompactionStats({ projectPath, repoId: repoScope }).catch(() => null)
+      const flagsReq = api.flags().catch(() => null)
       const next = await api.engineStats({ projectPath })
       setStats(next)
+      if (next.connected) {
+        void Promise.all([compactionReq, flagsReq]).then(([nextCompaction, nextFlags]) => {
+          if (nextCompaction) setCompactionStats(nextCompaction)
+          if (nextFlags?.flags) setFlags(nextFlags.flags)
+        })
+      }
     } catch (e) {
       setActionMsg({
         severity: 'error',
@@ -129,17 +159,20 @@ export function DragonflyEngineAnalytics({
     } finally {
       setLoading(false)
     }
-  }, [projectPath])
+  }, [projectPath, selectedRepo])
 
   useEffect(() => {
     if (initialStats) {
       setStats(initialStats)
       setLoading(false)
+      if (initialStats.connected) {
+        void loadCompactionAndFlags(selectedRepo || initialStats.project_repo_id)
+      }
       return
     }
     setLoading(true)
     void refresh()
-  }, [initialStats, refresh])
+  }, [initialStats, refresh, loadCompactionAndFlags, selectedRepo])
 
   useEffect(() => {
     if (!stats?.repos?.length || repoPinnedByUser) return
@@ -232,6 +265,14 @@ export function DragonflyEngineAnalytics({
         turn: `#${i + 1}`,
         tps: r.tps ?? 0,
         acceptPct: Number(((r.repo_ngram_accept_rate ?? 0) * 100).toFixed(1)),
+        sessionAcceptPct: Number(
+          (
+            (r.session_suffix_accept_rate ??
+              ((r.session_suffix_drafted ?? 0) > 0
+                ? (r.session_suffix_accepted ?? 0) / (r.session_suffix_drafted ?? 1)
+                : 0)) * 100
+          ).toFixed(1),
+        ),
         sharePct: Number(((r.repo_ngram_token_share ?? 0) * 100).toFixed(1)),
         ttft: r.ttft_s ?? 0,
         ingestMs: r.ingest_ms ?? 0,
@@ -241,8 +282,97 @@ export function DragonflyEngineAnalytics({
   )
 
   const comp = activeReport?.comparison
-  const drafterData = useMemo(
-    () => [
+  const prewarmFlag = flags?.find((f) => f.key === COMPACTION_PREWARM_FLAG)
+  const tier2Flag = flags?.find((f) => f.key === COMPACTION_TIER2_FLAG)
+  const prewarmLocked = !!prewarmFlag && (prewarmFlag.locked || prewarmFlag.source === 'env')
+  const tier2Locked = !!tier2Flag && (tier2Flag.locked || tier2Flag.source === 'env')
+  const prewarmEnabled =
+    prewarmFlag?.enabled ??
+    compactionStats?.compaction_draft_prewarm ??
+    stats?.compaction_draft_prewarm ??
+    false
+  const tier2Enabled =
+    tier2Flag?.enabled ??
+    compactionStats?.compaction_draft_tier2 ??
+    stats?.compaction_draft_tier2 ??
+    false
+
+  const handleToggleCompactionFlag = async (key: CompactionFlagKey, nextEnabled: boolean) => {
+    if (flagPending) return
+    const isPrewarm = key === COMPACTION_PREWARM_FLAG
+    if ((isPrewarm && prewarmLocked) || (!isPrewarm && tier2Locked)) return
+
+    const prevFlags = flags
+    const prevCompaction = compactionStats
+    const prevStats = stats
+    setFlagPending(true)
+    if (flags) {
+      setFlags(flags.map((f) => (f.key === key ? { ...f, enabled: nextEnabled, source: 'setting' } : f)))
+    }
+    if (compactionStats) {
+      setCompactionStats({ ...compactionStats, [key]: nextEnabled })
+    }
+    if (stats) {
+      setStats({ ...stats, [key]: nextEnabled })
+    }
+    try {
+      const res = await api.setFlag(key, nextEnabled)
+      if (res.flags) setFlags(res.flags)
+      setActionMsg({
+        severity: 'success',
+        text: `${isPrewarm ? 'Compaction Draft Prewarm' : 'Tier 2 Distillation'} ${nextEnabled ? 'enabled' : 'disabled'}`,
+      })
+    } catch (e) {
+      setFlags(prevFlags)
+      setCompactionStats(prevCompaction)
+      setStats(prevStats)
+      setActionMsg({
+        severity: 'error',
+        text: e instanceof Error ? e.message : `Failed to update ${key}`,
+      })
+    } finally {
+      setFlagPending(false)
+    }
+  }
+
+  const sessionSuffixStats = useMemo(() => {
+    let reqCycles = 0
+    let reqAccepted = 0
+    let reqDrafted = 0
+    for (const r of recentList) {
+      reqCycles += r.session_suffix_cycles ?? 0
+      reqAccepted += r.session_suffix_accepted ?? 0
+      reqDrafted += r.session_suffix_drafted ?? 0
+    }
+    const cycles = comp?.session_suffix_cycles ?? compactionStats?.totals?.cycles ?? reqCycles
+    const accepted =
+      comp?.session_suffix_accepted ?? compactionStats?.totals?.accepted_tokens ?? reqAccepted
+    const drafted =
+      comp?.session_suffix_drafted ?? compactionStats?.totals?.drafted_tokens ?? reqDrafted
+    const avgPerCycle =
+      comp?.session_suffix_avg_per_cycle ?? (cycles > 0 ? accepted / cycles : 0)
+    const baseMtpAvg = comp?.mtp_head_avg_per_cycle ?? 0
+    const repoNgramAvg = comp?.repo_ngram_avg_per_cycle ?? 0
+    const deltaVsMtp = comp?.delta_tok_per_cycle_vs_mtp ?? 0
+    const deltaSessionVsMtp =
+      comp?.delta_session_tok_per_cycle_vs_mtp ??
+      (cycles > 0 && (comp?.mtp_head_cycles ?? 0) > 0 ? avgPerCycle - baseMtpAvg : 0)
+    return {
+      cycles,
+      accepted,
+      drafted,
+      avgPerCycle,
+      baseMtpAvg,
+      repoNgramAvg,
+      deltaVsMtp,
+      deltaSessionVsMtp,
+      activeOverlays: compactionStats?.active_overlays ?? compactionStats?.totals?.session_count ?? 0,
+      overlayTokens: compactionStats?.totals?.total_tokens ?? 0,
+    }
+  }, [comp, compactionStats, recentList])
+
+  const drafterData = useMemo(() => {
+    const base = [
       {
         name: 'Repo N-Gram',
         avgPerCycle: comp?.repo_ngram_avg_per_cycle ?? 0,
@@ -264,9 +394,30 @@ export function DragonflyEngineAnalytics({
         accepted: comp?.mtp_head_accepted ?? 0,
         cycles: comp?.mtp_head_cycles ?? 0,
       },
-    ],
-    [comp, activeReport],
-  )
+    ]
+    if (
+      compactionStats?.enabled ||
+      prewarmEnabled ||
+      sessionSuffixStats.cycles > 0 ||
+      sessionSuffixStats.avgPerCycle > 0 ||
+      sessionSuffixStats.activeOverlays > 0
+    ) {
+      base.push({
+        name: 'Session Suffix',
+        avgPerCycle: Number(sessionSuffixStats.avgPerCycle.toFixed(2)),
+        acceptPct: Number(
+          (
+            (sessionSuffixStats.drafted > 0
+              ? sessionSuffixStats.accepted / sessionSuffixStats.drafted
+              : (comp?.session_suffix_accept_rate ?? 0)) * 100
+          ).toFixed(1),
+        ),
+        accepted: sessionSuffixStats.accepted,
+        cycles: sessionSuffixStats.cycles,
+      })
+    }
+    return base
+  }, [comp, activeReport, sessionSuffixStats, compactionStats?.enabled, prewarmEnabled])
 
   const orderData = useMemo(() => {
     const bo = activeReport?.by_order ?? {}
@@ -486,6 +637,193 @@ export function DragonflyEngineAnalytics({
             </Grid>
           </Grid>
 
+          <Card variant="outlined">
+            <CardContent>
+              <Stack
+                direction="row"
+                spacing={1.5}
+                useFlexGap
+                sx={{ alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', mb: 1.5 }}
+              >
+                <Stack direction="row" spacing={1} useFlexGap sx={{ alignItems: 'center', flexWrap: 'wrap' }}>
+                  <Typography variant="subtitle2">Compaction Draft</Typography>
+                  <Chip
+                    size="small"
+                    color={prewarmEnabled ? 'success' : 'default'}
+                    variant="outlined"
+                    label={prewarmEnabled ? 'Prewarm Active' : 'Prewarm Off'}
+                  />
+                  {compactionStats?.connected && (
+                    <Chip
+                      size="small"
+                      color={compactionStats.enabled ? 'success' : 'warning'}
+                      variant="outlined"
+                      label={compactionStats.enabled ? 'Engine Overlay On' : 'Engine Overlay Off'}
+                    />
+                  )}
+                  <Chip
+                    size="small"
+                    color={tier2Enabled || compactionStats?.tier2_enabled ? 'info' : 'default'}
+                    variant="outlined"
+                    label={tier2Enabled || compactionStats?.tier2_enabled ? 'Tier 2 Enabled' : 'Tier 2 Disabled'}
+                  />
+                  {compactionStats?.scope && (
+                    <Chip size="small" variant="outlined" label={`Scope: ${compactionStats.scope}`} />
+                  )}
+                </Stack>
+                <Stack direction="row" spacing={2} useFlexGap sx={{ alignItems: 'center', flexWrap: 'wrap' }}>
+                  <FormControlLabel
+                    control={
+                      <Switch
+                        size="small"
+                        checked={prewarmEnabled}
+                        disabled={prewarmLocked || flagPending}
+                        onChange={(_e, checked) => void handleToggleCompactionFlag(COMPACTION_PREWARM_FLAG, checked)}
+                        slotProps={{ input: { 'aria-label': 'Compaction Draft Prewarm' } }}
+                      />
+                    }
+                    label={<Typography variant="body2">Compaction Draft Prewarm</Typography>}
+                  />
+                  <FormControlLabel
+                    control={
+                      <Switch
+                        size="small"
+                        checked={tier2Enabled}
+                        disabled={tier2Locked || flagPending}
+                        onChange={(_e, checked) => void handleToggleCompactionFlag(COMPACTION_TIER2_FLAG, checked)}
+                        slotProps={{ input: { 'aria-label': 'Tier 2 Distillation' } }}
+                      />
+                    }
+                    label={<Typography variant="body2">Tier 2 Distillation</Typography>}
+                  />
+                </Stack>
+              </Stack>
+
+              <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mb: 1.5 }}>
+                SSD wear: Prewarm (Tier 1b) runs in RAM during decode and writes ~0.3-2 MiB only on compaction/handoff (&lt;= 64 MiB cap, &lt; 100 MB/day). Tier 2 spools a &lt;= 128 MiB/repo .safetensors ring + idle LoRA adapters (~0.5-4 GB/day; keep off for minimal SSD writes).
+              </Typography>
+
+              {prewarmEnabled && compactionStats?.connected && !compactionStats.enabled && (
+                <Alert severity="warning" sx={{ mb: 1.5 }}>
+                  Compaction Draft Prewarm is enabled in Dragonfly, but Compaction Draft is currently disabled on Dragonfly Engine. Enable it in oMLX Settings (Compaction Draft) so emitted bundles are indexed.
+                </Alert>
+              )}
+
+              <Grid container spacing={1.5}>
+                <Grid size={{ xs: 12, md: 6 }}>
+                  <Table size="small">
+                    <TableBody>
+                      <TableRow>
+                        <TableCell>session_suffix vs base drafter</TableCell>
+                        <TableCell align="right" sx={{ fontVariantNumeric: 'tabular-nums' }}>
+                          {sessionSuffixStats.avgPerCycle.toFixed(2)} tok/cycle vs{' '}
+                          {sessionSuffixStats.baseMtpAvg.toFixed(2)} tok/cycle MTP (
+                          {sessionSuffixStats.repoNgramAvg.toFixed(2)} Repo N-gram)
+                        </TableCell>
+                      </TableRow>
+                      <TableRow>
+                        <TableCell>delta_tok_per_cycle_vs_mtp</TableCell>
+                        <TableCell align="right" sx={{ fontVariantNumeric: 'tabular-nums' }}>
+                          {fmtDelta(sessionSuffixStats.deltaVsMtp)} tok/cycle
+                          {sessionSuffixStats.cycles > 0
+                            ? ` (session ${fmtDelta(sessionSuffixStats.deltaSessionVsMtp)} tok/cycle)`
+                            : ''}
+                        </TableCell>
+                      </TableRow>
+                      <TableRow>
+                        <TableCell>Overlay RAM / lookup hits</TableCell>
+                        <TableCell align="right" sx={{ fontVariantNumeric: 'tabular-nums' }}>
+                          {((compactionStats?.totals?.total_memory_bytes ?? 0) / (1024 * 1024)).toFixed(2)} MiB / 64 MiB ·{' '}
+                          {fmtNum(compactionStats?.totals?.lookup_matches)}/{fmtNum(compactionStats?.totals?.lookups)} matches ·{' '}
+                          {fmtNum(compactionStats?.totals?.full_accepts)} full
+                        </TableCell>
+                      </TableRow>
+                    </TableBody>
+                  </Table>
+                </Grid>
+                <Grid size={{ xs: 12, md: 6 }}>
+                  <Table size="small">
+                    <TableBody>
+                      <TableRow>
+                        <TableCell>active_overlays / session_suffix_accepted</TableCell>
+                        <TableCell align="right" sx={{ fontVariantNumeric: 'tabular-nums' }}>
+                          {fmtNum(sessionSuffixStats.activeOverlays)} active_overlays ·{' '}
+                          {fmtNum(sessionSuffixStats.accepted)} session_suffix_accepted (
+                          {fmtNum(sessionSuffixStats.overlayTokens)} tok)
+                        </TableCell>
+                      </TableRow>
+                      <TableRow>
+                        <TableCell>Tier 2 status</TableCell>
+                        <TableCell align="right" sx={{ fontVariantNumeric: 'tabular-nums' }}>
+                          {tier2Enabled || compactionStats?.tier2_enabled ? 'Enabled' : 'Disabled'} ·{' '}
+                          {fmtNum(compactionStats?.tier2?.jobs_completed)} completed ·{' '}
+                          {fmtNum(compactionStats?.tier2?.promotions)} promotions ·{' '}
+                          {fmtNum(compactionStats?.tier2?.jobs_queued)} queued
+                        </TableCell>
+                      </TableRow>
+                    </TableBody>
+                  </Table>
+                </Grid>
+              </Grid>
+
+              {(compactionStats?.overlays?.length ?? 0) > 0 ? (
+                <Box sx={{ mt: 2, overflowX: 'auto' }}>
+                  <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mb: 0.75, fontWeight: 600 }}>
+                    Active Session Overlays ({fmtNum(compactionStats?.overlays?.length)})
+                  </Typography>
+                  <Table size="small">
+                    <TableHead>
+                      <TableRow>
+                        <TableCell>Session</TableCell>
+                        <TableCell>Repo</TableCell>
+                        <TableCell align="right">Tokens / Spans</TableCell>
+                        <TableCell align="right">Lookups</TableCell>
+                        <TableCell align="right">Accepted / Cycles</TableCell>
+                        <TableCell align="right">TTL</TableCell>
+                      </TableRow>
+                    </TableHead>
+                    <TableBody>
+                      {(compactionStats?.overlays ?? []).slice(0, 16).map((o, idx) => {
+                        const ttlLeft = o.expires_at
+                          ? Math.max(0, Math.round(o.expires_at - Date.now() / 1000))
+                          : Math.round(o.ttl_s ?? 0)
+                        return (
+                          <TableRow key={`${o.repo_id ?? ''}-${o.session_id ?? ''}-${idx}`}>
+                            <TableCell sx={{ fontFamily: 'ui-monospace, monospace', fontSize: 11 }}>
+                              {o.session_id || '—'}
+                            </TableCell>
+                            <TableCell sx={{ fontFamily: 'ui-monospace, monospace', fontSize: 11 }}>
+                              {o.repo_id || '—'}
+                            </TableCell>
+                            <TableCell align="right" sx={{ fontVariantNumeric: 'tabular-nums' }}>
+                              {fmtNum(o.token_count)} tok · {fmtNum(o.span_count)} spans ·{' '}
+                              {((o.memory_bytes ?? 0) / 1024).toFixed(0)} KiB
+                            </TableCell>
+                            <TableCell align="right" sx={{ fontVariantNumeric: 'tabular-nums' }}>
+                              {fmtNum(o.lookup_matches)} / {fmtNum(o.lookups)}
+                            </TableCell>
+                            <TableCell align="right" sx={{ fontVariantNumeric: 'tabular-nums' }}>
+                              {fmtNum(o.accepted_tokens)} / {fmtNum(o.drafted_tokens)} ({fmtNum(o.cycles)} cyc)
+                            </TableCell>
+                            <TableCell align="right" sx={{ fontVariantNumeric: 'tabular-nums' }}>
+                              {ttlLeft}s
+                            </TableCell>
+                          </TableRow>
+                        )
+                      })}
+                    </TableBody>
+                  </Table>
+                </Box>
+              ) : (
+                (compactionStats?.enabled || prewarmEnabled) && (
+                  <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 1.5 }}>
+                    No active session overlays yet — compact a session, shrink/offload a context note, or open a handoff to populate live session overlays.
+                  </Typography>
+                )
+              )}
+            </CardContent>
+          </Card>
+
           <Grid container spacing={2}>
             <Grid size={{ xs: 12, lg: 6 }}>
               <Card variant="outlined">
@@ -527,6 +865,7 @@ export function DragonflyEngineAnalytics({
                           {timelineMetric === 'accept' && (
                             <>
                               <Line type="monotone" dataKey="acceptPct" name="Repo Accept %" stroke={chartColors.accent} strokeWidth={2} dot={{ r: 2.5 }} />
+                              <Line type="monotone" dataKey="sessionAcceptPct" name="Session Accept %" stroke={chartColors.green} strokeWidth={2} dot={{ r: 2.5 }} />
                               <Line type="monotone" dataKey="sharePct" name="Output Share %" stroke={chartColors.purple} strokeWidth={2} dot={{ r: 2.5 }} />
                             </>
                           )}
@@ -551,7 +890,7 @@ export function DragonflyEngineAnalytics({
                     <Grid size={{ xs: 12, sm: 6 }}>
                       <Box sx={{ height: 220 }}>
                         <ResponsiveContainer>
-                          <BarChart data={drafterData}>
+                          <BarChart data={drafterData} margin={{ right: 16 }}>
                             <CartesianGrid strokeDasharray="3 3" stroke={theme.palette.divider} />
                             <XAxis dataKey="name" tick={{ fill: theme.palette.text.secondary, fontSize: 10 }} />
                             <YAxis tick={{ fill: theme.palette.text.secondary, fontSize: 10 }} />
@@ -598,7 +937,7 @@ export function DragonflyEngineAnalytics({
                       <TableRow>
                         <TableCell>Repo vs MTP / Context</TableCell>
                         <TableCell align="right">
-                          {fmtNum(comp?.repo_ngram_accepted ?? activeReport?.total_accepted_tokens)} repo · {fmtNum(comp?.context_copy_accepted)} ctx · {fmtNum(comp?.mtp_head_accepted)} mtp
+                          {fmtNum(comp?.repo_ngram_accepted ?? activeReport?.total_accepted_tokens)} repo · {fmtNum(comp?.context_copy_accepted)} ctx · {fmtNum(comp?.mtp_head_accepted)} mtp · {fmtNum(sessionSuffixStats.accepted)} session
                         </TableCell>
                       </TableRow>
                       <TableRow>
@@ -691,6 +1030,7 @@ export function DragonflyEngineAnalytics({
                     <TableCell align="right">TTFT</TableCell>
                     <TableCell align="right">Ingest</TableCell>
                     <TableCell align="right">Repo Acc%</TableCell>
+                    <TableCell align="right">Session Acc%</TableCell>
                     <TableCell align="right">vs MTP (Δ/cyc)</TableCell>
                     <TableCell align="right">Share %</TableCell>
                     <TableCell align="right">Budget / Skips</TableCell>
@@ -699,7 +1039,7 @@ export function DragonflyEngineAnalytics({
                 <TableBody>
                   {recentList.length === 0 ? (
                     <TableRow>
-                      <TableCell colSpan={selectedRepo ? 9 : 10}>
+                      <TableCell colSpan={selectedRepo ? 10 : 11}>
                         <Typography variant="body2" color="text.secondary">
                           No requests recorded yet
                         </Typography>
@@ -721,7 +1061,15 @@ export function DragonflyEngineAnalytics({
                           {pct(r.repo_ngram_accept_rate)} ({fmtNum(r.repo_ngram_accepted)}/{fmtNum(r.repo_ngram_drafted)})
                         </TableCell>
                         <TableCell align="right">
+                          {(r.session_suffix_drafted ?? 0) > 0
+                            ? `${pct(r.session_suffix_accept_rate ?? ((r.session_suffix_accepted ?? 0) / (r.session_suffix_drafted ?? 1)))} (${fmtNum(r.session_suffix_accepted)}/${fmtNum(r.session_suffix_drafted)})`
+                            : '—'}
+                        </TableCell>
+                        <TableCell align="right">
                           {fmtDelta(r.delta_tok_per_cycle_vs_mtp)} ({fmtDelta(r.net_tokens_vs_mtp)})
+                          {(r.session_suffix_cycles ?? 0) > 0
+                            ? ` · sess ${fmtDelta(r.delta_session_tok_per_cycle_vs_mtp)}`
+                            : ''}
                         </TableCell>
                         <TableCell align="right">{pct(r.repo_ngram_token_share)}</TableCell>
                         <TableCell align="right">

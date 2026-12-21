@@ -248,6 +248,7 @@ func main() {
 			}
 			dashboard.RegisterEnginePrewarmHook()
 			dashboard.RegisterConventionsHook()
+			dashboard.RegisterCompactionBundleHooks()
 			dbReady <- nil
 
 			db.BeforeForceCheckpoint = func() {

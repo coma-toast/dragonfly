@@ -1,9 +1,13 @@
 package dashboard
 
 import (
+	"container/list"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -11,27 +15,34 @@ import (
 	"sync"
 	"time"
 
+	"github.com/coma-toast/dragonfly/internal/contextnotes"
 	"github.com/coma-toast/dragonfly/internal/db"
 	"github.com/coma-toast/dragonfly/internal/engineclient"
 	"github.com/coma-toast/dragonfly/internal/flags"
+	"github.com/coma-toast/dragonfly/internal/handoff"
+	"github.com/coma-toast/dragonfly/internal/ignorefiles"
 	"github.com/coma-toast/dragonfly/internal/indexer"
+	"github.com/coma-toast/dragonfly/internal/mcp"
+	"github.com/coma-toast/dragonfly/internal/memory"
 	"github.com/coma-toast/dragonfly/internal/ngramopt"
 	"github.com/coma-toast/dragonfly/internal/realtime"
 	"github.com/coma-toast/dragonfly/internal/trail"
 )
 
 type engineStatsAPIResponse struct {
-	Enabled        bool              `json:"enabled"`
-	Connected      bool              `json:"connected"`
-	Mode           string            `json:"mode,omitempty"`
-	EngineURL      string            `json:"engine_url,omitempty"`
-	HasAPIKey      bool              `json:"has_api_key,omitempty"`
-	SelectedRepoID string            `json:"selected_repo_id,omitempty"`
-	ProjectRepoID  string            `json:"project_repo_id,omitempty"`
-	Totals         map[string]any    `json:"totals,omitempty"`
-	Repos          []map[string]any  `json:"repos,omitempty"`
-	LoadedVocabs   map[string]string `json:"loaded_vocabs,omitempty"`
-	Error          string            `json:"error,omitempty"`
+	Enabled                bool              `json:"enabled"`
+	Connected              bool              `json:"connected"`
+	Mode                   string            `json:"mode,omitempty"`
+	EngineURL              string            `json:"engine_url,omitempty"`
+	HasAPIKey              bool              `json:"has_api_key,omitempty"`
+	SelectedRepoID         string            `json:"selected_repo_id,omitempty"`
+	ProjectRepoID          string            `json:"project_repo_id,omitempty"`
+	CompactionDraftPrewarm bool              `json:"compaction_draft_prewarm"`
+	CompactionDraftTier2   bool              `json:"compaction_draft_tier2"`
+	Totals                 map[string]any    `json:"totals,omitempty"`
+	Repos                  []map[string]any  `json:"repos,omitempty"`
+	LoadedVocabs           map[string]string `json:"loaded_vocabs,omitempty"`
+	Error                  string            `json:"error,omitempty"`
 }
 
 type engineResetRequest struct {
@@ -140,30 +151,36 @@ func handleEngineStats(w http.ResponseWriter, r *http.Request) {
 	cfg := engineConfigFromSettings()
 	projectRepoID := safeRepoSlug(r.URL.Query().Get("project_path"))
 	explicitRepoID := strings.TrimSpace(r.URL.Query().Get("repo_id"))
+	prewarmFlag := flags.Enabled(flags.KeyCompactionDraftPrewarm)
+	tier2Flag := flags.Enabled(flags.KeyCompactionDraftTier2)
 	if !cfg.Enabled {
 		_ = json.NewEncoder(w).Encode(engineStatsAPIResponse{
-			Enabled:       false,
-			Connected:     false,
-			EngineURL:     cfg.BaseURL,
-			HasAPIKey:     cfg.APIKey != "",
-			ProjectRepoID: projectRepoID,
+			Enabled:                false,
+			Connected:              false,
+			EngineURL:              cfg.BaseURL,
+			HasAPIKey:              cfg.APIKey != "",
+			ProjectRepoID:          projectRepoID,
+			CompactionDraftPrewarm: prewarmFlag,
+			CompactionDraftTier2:   tier2Flag,
 		})
 		return
 	}
 	client := engineclient.New(cfg)
 	stats, err := client.GetStats(r.Context(), explicitRepoID)
 	resp := engineStatsAPIResponse{
-		Enabled:        true,
-		Connected:      stats.Connected,
-		Mode:           stats.Mode,
-		EngineURL:      cfg.BaseURL,
-		HasAPIKey:      cfg.APIKey != "",
-		SelectedRepoID: explicitRepoID,
-		ProjectRepoID:  projectRepoID,
-		Totals:         stats.Totals,
-		Repos:          stats.Repos,
-		LoadedVocabs:   stats.LoadedVocabs,
-		Error:          stats.Error,
+		Enabled:                true,
+		Connected:              stats.Connected,
+		Mode:                   stats.Mode,
+		EngineURL:              cfg.BaseURL,
+		HasAPIKey:              cfg.APIKey != "",
+		SelectedRepoID:         explicitRepoID,
+		ProjectRepoID:          projectRepoID,
+		CompactionDraftPrewarm: prewarmFlag,
+		CompactionDraftTier2:   tier2Flag,
+		Totals:                 stats.Totals,
+		Repos:                  stats.Repos,
+		LoadedVocabs:           stats.LoadedVocabs,
+		Error:                  stats.Error,
 	}
 	if err != nil && resp.Error == "" {
 		resp.Error = err.Error()
@@ -554,6 +571,30 @@ func RegisterEnginePrewarmHook() {
 	})
 }
 
+func scheduleCompactionEvent(ev contextnotes.CompactionEvent) {
+	if len(ev.Spans) == 0 {
+		return
+	}
+	spans := make([]RawCompactionSpan, 0, len(ev.Spans))
+	for _, sp := range ev.Spans {
+		spans = append(spans, RawCompactionSpan{
+			Text:       sp.Text,
+			RelPath:    sp.RelPath,
+			SourceKind: sp.SourceKind,
+			Weight:     sp.Weight,
+		})
+	}
+	ScheduleCompactionBundle(ev.ProjectPath, ev.SessionID, ev.Trigger, spans)
+}
+
+// RegisterCompactionBundleHooks wires context-note, handoff, and MCP hooks to
+// emit debounced, sanitized compaction bundles when compaction draft prewarming is enabled.
+func RegisterCompactionBundleHooks() {
+	contextnotes.SetCompactionHook(scheduleCompactionEvent)
+	handoff.SetCompactionHook(scheduleCompactionEvent)
+	mcp.SetCompactionHook(scheduleCompactionEvent)
+}
+
 func scheduleEnginePrewarm(projectPath string) {
 	if projectPath == "" || !flags.Enabled(flags.KeyDragonflyEngine) {
 		return
@@ -588,4 +629,478 @@ func pushEnginePrewarm(projectPath string) {
 		Texts:  texts,
 		Weight: 1,
 	})
+}
+
+const (
+	maxCompactionSpanBytes = 256 * 1024
+	compactionDedupMax     = 1024
+)
+
+// RawCompactionSpan is an unsanitized context span before secret/path filtering and redaction.
+type RawCompactionSpan struct {
+	Text       string `json:"text"`
+	RelPath    string `json:"rel_path"`
+	SourceKind string `json:"source_kind"`
+	Weight     int    `json:"weight"`
+}
+
+type compactionDedupKey struct {
+	sessionID string
+	repoID    string
+	textHash  [32]byte
+}
+
+type pendingCompactionBatch struct {
+	projectPath string
+	sessionID   string
+	trigger     string
+	spans       []RawCompactionSpan
+	timer       *time.Timer
+}
+
+var (
+	compactionDedupMu    sync.Mutex
+	compactionDedupOrder = list.New()
+	compactionDedupMap   = map[compactionDedupKey]*list.Element{}
+
+	compactionMu       sync.Mutex
+	compactionDebounce = 1500 * time.Millisecond
+	compactionPending  = map[string]*pendingCompactionBatch{}
+)
+
+func resetCompactionDedupForTest() {
+	compactionDedupMu.Lock()
+	compactionDedupOrder.Init()
+	compactionDedupMap = map[compactionDedupKey]*list.Element{}
+	compactionDedupMu.Unlock()
+}
+
+func setCompactionDebounceForTest(d time.Duration) func() {
+	compactionMu.Lock()
+	old := compactionDebounce
+	compactionDebounce = d
+	compactionMu.Unlock()
+	return func() {
+		compactionMu.Lock()
+		compactionDebounce = old
+		for k, batch := range compactionPending {
+			batch.timer.Stop()
+			delete(compactionPending, k)
+		}
+		compactionMu.Unlock()
+	}
+}
+
+func markCompactionSpanSeen(key compactionDedupKey) bool {
+	compactionDedupMu.Lock()
+	defer compactionDedupMu.Unlock()
+	if el, ok := compactionDedupMap[key]; ok {
+		compactionDedupOrder.MoveToFront(el)
+		return true
+	}
+	if compactionDedupOrder.Len() >= compactionDedupMax {
+		oldest := compactionDedupOrder.Back()
+		if oldest != nil {
+			compactionDedupOrder.Remove(oldest)
+			delete(compactionDedupMap, oldest.Value.(compactionDedupKey))
+		}
+	}
+	el := compactionDedupOrder.PushFront(key)
+	compactionDedupMap[key] = el
+	return false
+}
+
+func isSecretOrIgnoredPath(cleanRoot, relPath string, ign *ignorefiles.Matcher) (string, bool) {
+	rel := strings.TrimSpace(relPath)
+	if rel == "" {
+		return "", false
+	}
+	if filepath.IsAbs(rel) {
+		if cleanRoot == "" || cleanRoot == "." {
+			return "", true
+		}
+		r, err := filepath.Rel(cleanRoot, filepath.Clean(rel))
+		if err != nil {
+			return "", true
+		}
+		rel = r
+	}
+	relSlash := filepath.ToSlash(filepath.Clean(rel))
+	if relSlash == "." || relSlash == ".." || strings.HasPrefix(relSlash, "../") {
+		return "", true
+	}
+	if ngramopt.IsSecretOrIgnoredPath(relSlash) {
+		return "", true
+	}
+	if ign != nil && cleanRoot != "" && cleanRoot != "." {
+		if ign.Excluded(filepath.Join(cleanRoot, filepath.FromSlash(relSlash)), false) {
+			return "", true
+		}
+	}
+	return relSlash, false
+}
+
+// SanitizeCompactionSpans filters secret/ignored/binary/oversized spans, redacts secrets,
+// hashes file paths to 8 hex chars, and deduplicates via a bounded 1024-entry LRU.
+func SanitizeCompactionSpans(projectPath, sessionID, repoID string, spans []RawCompactionSpan) []engineclient.CompactionSpan {
+	if len(spans) == 0 {
+		return nil
+	}
+	cleanRoot := filepath.Clean(strings.TrimSpace(projectPath))
+	var ign *ignorefiles.Matcher
+	if cleanRoot != "" && cleanRoot != "." {
+		ign = ignorefiles.New(cleanRoot, []string{"node_modules", ".git", "vendor"})
+	}
+	out := make([]engineclient.CompactionSpan, 0, len(spans))
+	for _, sp := range spans {
+		if len(sp.Text) == 0 || len(sp.Text) > maxCompactionSpanBytes || strings.IndexByte(sp.Text, 0) >= 0 {
+			continue
+		}
+		var filePathHash string
+		if strings.TrimSpace(sp.RelPath) != "" {
+			relSlash, skip := isSecretOrIgnoredPath(cleanRoot, sp.RelPath, ign)
+			if skip {
+				continue
+			}
+			sum := sha256.Sum256([]byte(relSlash))
+			filePathHash = hex.EncodeToString(sum[:])[:8]
+		}
+		redacted, _ := memory.RedactText(sp.Text)
+		if strings.TrimSpace(redacted) == "" {
+			continue
+		}
+		key := compactionDedupKey{
+			sessionID: sessionID,
+			repoID:    repoID,
+			textHash:  sha256.Sum256([]byte(redacted)),
+		}
+		if markCompactionSpanSeen(key) {
+			continue
+		}
+		out = append(out, engineclient.CompactionSpan{
+			Text:         redacted,
+			SourceKind:   sp.SourceKind,
+			Weight:       sp.Weight,
+			FilePathHash: filePathHash,
+		})
+	}
+	return out
+}
+
+// EmitCompactionBundle sanitizes and sends a compaction span bundle to Dragonfly Engine
+// when both feature_dragonfly_engine and compaction_draft_prewarm are enabled. Fails open.
+func EmitCompactionBundle(ctx context.Context, projectPath, sessionID, trigger string, spans []RawCompactionSpan) error {
+	if !flags.Enabled(flags.KeyDragonflyEngine) || !flags.Enabled(flags.KeyCompactionDraftPrewarm) {
+		return nil
+	}
+	client := engineClientFromSettings()
+	if !client.Enabled() {
+		return nil
+	}
+	repoID := safeRepoSlug(projectPath)
+	sanitized := SanitizeCompactionSpans(projectPath, sessionID, repoID, spans)
+	if len(sanitized) == 0 {
+		return nil
+	}
+	out, err := client.PostCompactionBundle(ctx, engineclient.CompactionBundleRequest{
+		RepoID:    repoID,
+		SessionID: sessionID,
+		Trigger:   trigger,
+		Spans:     sanitized,
+	})
+	if err != nil || out.Status == "" {
+		logger.Debug("Compaction bundle emission failed open", "repo_id", repoID, "session_id", sessionID, "error", err)
+	}
+	return nil
+}
+
+// ScheduleCompactionBundle coalesces bursts of compaction bundle emissions using a 1500ms debounce.
+func ScheduleCompactionBundle(projectPath, sessionID, trigger string, spans []RawCompactionSpan) {
+	if !flags.Enabled(flags.KeyDragonflyEngine) || !flags.Enabled(flags.KeyCompactionDraftPrewarm) {
+		return
+	}
+	if len(spans) == 0 {
+		return
+	}
+	key := projectPath + "\x00" + sessionID
+	compactionMu.Lock()
+	delay := compactionDebounce
+	batch, ok := compactionPending[key]
+	if ok {
+		batch.timer.Stop()
+		if trigger != "" {
+			batch.trigger = trigger
+		}
+		batch.spans = append(batch.spans, spans...)
+	} else {
+		copied := append([]RawCompactionSpan(nil), spans...)
+		batch = &pendingCompactionBatch{
+			projectPath: projectPath,
+			sessionID:   sessionID,
+			trigger:     trigger,
+			spans:       copied,
+		}
+		compactionPending[key] = batch
+	}
+	batch.timer = time.AfterFunc(delay, func() {
+		compactionMu.Lock()
+		current, exists := compactionPending[key]
+		if !exists || current != batch {
+			compactionMu.Unlock()
+			return
+		}
+		delete(compactionPending, key)
+		compactionMu.Unlock()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = EmitCompactionBundle(ctx, current.projectPath, current.sessionID, current.trigger, current.spans)
+	})
+	compactionMu.Unlock()
+}
+
+type engineCompactionRequest struct {
+	ProjectPath string              `json:"project_path"`
+	RepoID      string              `json:"repo_id"`
+	SessionID   string              `json:"session_id"`
+	VocabKey    string              `json:"vocab_key"`
+	Model       string              `json:"model"`
+	Trigger     string              `json:"trigger"`
+	Spans       []RawCompactionSpan `json:"spans"`
+}
+
+type engineCompactionAPIResponse struct {
+	Enabled                bool   `json:"enabled"`
+	Connected              bool   `json:"connected"`
+	CompactionDraftPrewarm bool   `json:"compaction_draft_prewarm"`
+	CompactionDraftTier2   bool   `json:"compaction_draft_tier2"`
+	Status                 string `json:"status"`
+	RepoID                 string `json:"repo_id,omitempty"`
+	SessionID              string `json:"session_id,omitempty"`
+	VocabKey               string `json:"vocab_key,omitempty"`
+	SpansIngested          int    `json:"spans_ingested"`
+	TokensIngested         int    `json:"tokens_ingested"`
+	OverlayTokens          int    `json:"overlay_tokens"`
+	ActiveOverlays         int    `json:"active_overlays"`
+	Error                  string `json:"error,omitempty"`
+}
+
+type engineCompactionStatsAPIResponse struct {
+	Enabled                bool             `json:"enabled"`
+	Connected              bool             `json:"connected"`
+	CompactionDraftPrewarm bool             `json:"compaction_draft_prewarm"`
+	CompactionDraftTier2   bool             `json:"compaction_draft_tier2"`
+	Tier2Enabled           bool             `json:"tier2_enabled"`
+	Scope                  string           `json:"scope,omitempty"`
+	ActiveOverlays         int              `json:"active_overlays"`
+	Overlays               []map[string]any `json:"overlays,omitempty"`
+	Totals                 map[string]any   `json:"totals,omitempty"`
+	Tier2                  map[string]any   `json:"tier2,omitempty"`
+	Error                  string           `json:"error,omitempty"`
+}
+
+type engineCompactionRollbackRequest struct {
+	ProjectPath string `json:"project_path"`
+	RepoID      string `json:"repo_id"`
+	ClearSpool  bool   `json:"clear_spool"`
+}
+
+type engineCompactionRollbackAPIResponse struct {
+	Enabled      bool   `json:"enabled"`
+	Connected    bool   `json:"connected"`
+	Status       string `json:"status"`
+	RepoID       string `json:"repo_id,omitempty"`
+	Detached     bool   `json:"detached"`
+	SpoolCleared bool   `json:"spool_cleared"`
+	Error        string `json:"error,omitempty"`
+}
+
+func handleEngineCompaction(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if r.Body == nil {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(engineCompactionAPIResponse{Status: "error", Error: "request body is required"})
+		return
+	}
+	var reqBody engineCompactionRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&reqBody); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(engineCompactionAPIResponse{Status: "error", Error: "invalid json: " + err.Error()})
+		return
+	}
+	projectPath := strings.TrimSpace(reqBody.ProjectPath)
+	if projectPath != "" {
+		projectPath = filepath.Clean(projectPath)
+	}
+	repoID := strings.TrimSpace(reqBody.RepoID)
+	if repoID == "" && projectPath != "" {
+		repoID = safeRepoSlug(projectPath)
+	}
+	prewarmOn := flags.Enabled(flags.KeyCompactionDraftPrewarm)
+	tier2On := flags.Enabled(flags.KeyCompactionDraftTier2)
+	cfg := engineConfigFromSettings()
+	if !cfg.Enabled || !prewarmOn {
+		_ = json.NewEncoder(w).Encode(engineCompactionAPIResponse{
+			Enabled:                false,
+			Connected:              false,
+			CompactionDraftPrewarm: prewarmOn,
+			CompactionDraftTier2:   tier2On,
+			Status:                 "disabled",
+			RepoID:                 repoID,
+			SessionID:              reqBody.SessionID,
+		})
+		return
+	}
+	if cfg.BaseURL == "" {
+		_ = json.NewEncoder(w).Encode(engineCompactionAPIResponse{
+			Enabled:                true,
+			Connected:              false,
+			CompactionDraftPrewarm: prewarmOn,
+			CompactionDraftTier2:   tier2On,
+			Status:                 "standalone",
+			RepoID:                 repoID,
+			SessionID:              reqBody.SessionID,
+		})
+		return
+	}
+	sanitized := SanitizeCompactionSpans(projectPath, reqBody.SessionID, repoID, reqBody.Spans)
+	if len(sanitized) == 0 {
+		_ = json.NewEncoder(w).Encode(engineCompactionAPIResponse{
+			Enabled:                true,
+			Connected:              true,
+			CompactionDraftPrewarm: prewarmOn,
+			CompactionDraftTier2:   tier2On,
+			Status:                 "empty",
+			RepoID:                 repoID,
+			SessionID:              reqBody.SessionID,
+		})
+		return
+	}
+	client := engineclient.New(cfg)
+	out, err := client.PostCompactionBundle(r.Context(), engineclient.CompactionBundleRequest{
+		RepoID:    repoID,
+		SessionID: reqBody.SessionID,
+		VocabKey:  strings.TrimSpace(reqBody.VocabKey),
+		Model:     strings.TrimSpace(reqBody.Model),
+		Trigger:   strings.TrimSpace(reqBody.Trigger),
+		Spans:     sanitized,
+	})
+	resp := engineCompactionAPIResponse{
+		Enabled:                true,
+		Connected:              out.Status != "",
+		CompactionDraftPrewarm: prewarmOn,
+		CompactionDraftTier2:   tier2On,
+		Status:                 out.Status,
+		RepoID:                 repoID,
+		SessionID:              reqBody.SessionID,
+		VocabKey:               out.VocabKey,
+		SpansIngested:          out.SpansIngested,
+		TokensIngested:         out.TokensIngested,
+		OverlayTokens:          out.OverlayTokens,
+		ActiveOverlays:         out.ActiveOverlays,
+	}
+	if out.RepoID != "" {
+		resp.RepoID = out.RepoID
+	}
+	if out.SessionID != "" {
+		resp.SessionID = out.SessionID
+	}
+	if resp.Status == "" {
+		resp.Status = "unavailable"
+	}
+	if err != nil {
+		resp.Error = err.Error()
+	}
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+func handleEngineCompactionStats(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	prewarmOn := flags.Enabled(flags.KeyCompactionDraftPrewarm)
+	tier2On := flags.Enabled(flags.KeyCompactionDraftTier2)
+	cfg := engineConfigFromSettings()
+	if !cfg.Enabled || cfg.BaseURL == "" {
+		_ = json.NewEncoder(w).Encode(engineCompactionStatsAPIResponse{
+			Enabled:                false,
+			Connected:              false,
+			CompactionDraftPrewarm: prewarmOn,
+			CompactionDraftTier2:   tier2On,
+		})
+		return
+	}
+	explicitRepoID := strings.TrimSpace(r.URL.Query().Get("repo_id"))
+	client := engineclient.New(cfg)
+	stats, err := client.GetCompactionStats(r.Context(), explicitRepoID)
+	resp := engineCompactionStatsAPIResponse{
+		Enabled:                stats.Enabled,
+		Connected:              stats.Error == "",
+		CompactionDraftPrewarm: prewarmOn,
+		CompactionDraftTier2:   tier2On,
+		Tier2Enabled:           stats.Tier2Enabled,
+		Scope:                  stats.Scope,
+		ActiveOverlays:         stats.ActiveOverlays,
+		Overlays:               stats.Overlays,
+		Totals:                 stats.Totals,
+		Tier2:                  stats.Tier2,
+		Error:                  stats.Error,
+	}
+	if err != nil && resp.Error == "" {
+		resp.Error = err.Error()
+		resp.Connected = false
+	}
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+func handleEngineCompactionRollback(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	var reqBody engineCompactionRollbackRequest
+	if r.Body != nil {
+		_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&reqBody)
+	}
+	repoID := strings.TrimSpace(reqBody.RepoID)
+	if repoID == "" && strings.TrimSpace(reqBody.ProjectPath) != "" {
+		repoID = safeRepoSlug(reqBody.ProjectPath)
+	}
+	cfg := engineConfigFromSettings()
+	if !cfg.Enabled || cfg.BaseURL == "" {
+		_ = json.NewEncoder(w).Encode(engineCompactionRollbackAPIResponse{
+			Enabled:   cfg.Enabled,
+			Connected: false,
+			Status:    "standalone",
+			RepoID:    repoID,
+		})
+		return
+	}
+	client := engineclient.New(cfg)
+	out, err := client.RollbackCompaction(r.Context(), repoID, reqBody.ClearSpool)
+	resp := engineCompactionRollbackAPIResponse{
+		Enabled:      true,
+		Connected:    out.Status != "",
+		Status:       out.Status,
+		RepoID:       repoID,
+		Detached:     out.Detached,
+		SpoolCleared: out.SpoolCleared,
+	}
+	if out.RepoID != "" {
+		resp.RepoID = out.RepoID
+	}
+	if resp.Status == "" {
+		resp.Status = "unavailable"
+	}
+	if err != nil {
+		resp.Error = err.Error()
+	}
+	_ = json.NewEncoder(w).Encode(resp)
 }

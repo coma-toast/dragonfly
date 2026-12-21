@@ -135,4 +135,12 @@ export const api = {
   restartNow: noop,
   installONNXRuntime: noop,
   engineStats: async () => ({ enabled: false, connected: false }),
+  engineCompactionStats: async () => ({
+    enabled: false,
+    connected: false,
+    compaction_draft_prewarm: false,
+    compaction_draft_tier2: false,
+    tier2_enabled: false,
+    active_overlays: 0,
+  }),
 }
