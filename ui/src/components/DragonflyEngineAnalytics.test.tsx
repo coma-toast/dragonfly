@@ -487,4 +487,125 @@ describe('DragonflyEngineAnalytics', () => {
     expect(setFlagSpy).toHaveBeenCalledWith('compaction_draft_prewarm', false)
     expect(prewarmToggle?.checked).toBe(false)
   })
+
+  it('shows active session overlays, engine-disabled warning, and per-request session_suffix hits', async () => {
+    vi.spyOn(api, 'engineStats').mockResolvedValue({
+      enabled: true,
+      connected: true,
+      mode: 'dynamic',
+      engine_url: 'http://127.0.0.1:8000',
+      project_repo_id: 'big-repo_1234abcd',
+      compaction_draft_prewarm: true,
+      compaction_draft_tier2: false,
+      totals: {
+        repo_count: 1,
+        requests_served: 1,
+        total_completion_tokens: 160,
+        saved_decode_steps: 7,
+        comparison: {
+          repo_ngram_cycles: 0,
+          repo_ngram_accepted: 0,
+          mtp_head_cycles: 69,
+          mtp_head_accepted: 69,
+          mtp_head_avg_per_cycle: 1.0,
+          session_suffix_cycles: 1,
+          session_suffix_drafted: 15,
+          session_suffix_accepted: 7,
+          session_suffix_accept_rate: 0.4667,
+          session_suffix_avg_per_cycle: 7.0,
+          delta_session_tok_per_cycle_vs_mtp: 6.0,
+          delta_tok_per_cycle_vs_mtp: 0.0,
+        },
+        recent_requests: [
+          {
+            timestamp: 1700000100,
+            repo_id: 'dragonfly-live-e2e',
+            prompt_tokens: 2059,
+            completion_tokens: 160,
+            tps: 57.9,
+            ttft_s: 0.09,
+            repo_ngram_drafted: 0,
+            repo_ngram_accepted: 0,
+            session_suffix_cycles: 1,
+            session_suffix_drafted: 15,
+            session_suffix_accepted: 7,
+            session_suffix_accept_rate: 0.4667,
+            delta_session_tok_per_cycle_vs_mtp: 6.0,
+            delta_tok_per_cycle_vs_mtp: 0.0,
+          },
+        ],
+      },
+    })
+
+    vi.spyOn(api, 'engineCompactionStats').mockResolvedValue({
+      enabled: false,
+      connected: true,
+      compaction_draft_prewarm: true,
+      compaction_draft_tier2: false,
+      tier2_enabled: false,
+      scope: 'session',
+      active_overlays: 1,
+      overlays: [
+        {
+          repo_id: 'dragonfly-live-e2e',
+          session_id: 'jd548-real-10',
+          token_count: 21604,
+          span_count: 14,
+          cycles: 1,
+          drafted_tokens: 15,
+          accepted_tokens: 7,
+          full_accepts: 0,
+          lookups: 77,
+          lookup_matches: 1,
+          memory_bytes: 524288,
+          ttl_s: 900,
+        },
+      ],
+      totals: {
+        session_count: 1,
+        total_tokens: 21604,
+        total_memory_bytes: 524288,
+        cycles: 1,
+        drafted_tokens: 15,
+        accepted_tokens: 7,
+        full_accepts: 0,
+        lookups: 77,
+        lookup_matches: 1,
+      },
+    })
+
+    vi.spyOn(api, 'flags').mockResolvedValue({
+      flags: [
+        {
+          key: 'compaction_draft_prewarm',
+          env: 'DRAGONFLY_COMPACTION_DRAFT_PREWARM',
+          description: 'Tier 1b compaction prewarm',
+          enabled: true,
+          default: false,
+          source: 'setting',
+          locked: false,
+        },
+      ],
+    })
+
+    await act(async () => {
+      root.render(
+        <ThemeProvider theme={dashboardTheme}>
+          <DragonflyEngineAnalytics projectPath="/Users/jason/big-repo" />
+        </ThemeProvider>,
+      )
+    })
+
+    const text = container.textContent ?? ''
+    expect(text).toContain('Engine Overlay Off')
+    expect(text).toContain('disabled on Dragonfly Engine')
+    expect(text).toContain('Active Session Overlays')
+    expect(text).toContain('jd548-real-10')
+    expect(text).toContain('21,604')
+    expect(text).toContain('0.50 MiB / 64 MiB')
+    expect(text).toContain('1/77 matches')
+    expect(text).toContain('Session Acc%')
+    expect(text).toContain('46.7% (7/15)')
+    expect(text).toContain('sess +6.00')
+  })
 })

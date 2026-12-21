@@ -1711,14 +1711,19 @@ export interface EngineStatsResponse {
 
 export interface CompactionOverlay {
   repo_id?: string
+  vocab_key?: string
   session_id?: string
   token_count?: number
+  span_count?: number
+  ttl_s?: number
+  expires_at?: number
   cycles?: number
   drafted_tokens?: number
   accepted_tokens?: number
   full_accepts?: number
   lookups?: number
   lookup_matches?: number
+  consecutive_misses?: number
   memory_bytes?: number
 }
 

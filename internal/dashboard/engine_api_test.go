@@ -516,6 +516,7 @@ func TestCompactionEmissionGatingDebounceAndProxyEndpoints(t *testing.T) {
 	var capturedBundles []engineclient.CompactionBundleRequest
 	var engineOffline atomic.Bool
 
+	var capturedStatsRepos []string
 	mockEngine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if engineOffline.Load() {
 			w.WriteHeader(http.StatusServiceUnavailable)
@@ -541,6 +542,9 @@ func TestCompactionEmissionGatingDebounceAndProxyEndpoints(t *testing.T) {
 			})
 		case r.Method == http.MethodGet && r.URL.Path == "/admin/api/draft/compaction/stats":
 			engineCalls.Add(1)
+			mu.Lock()
+			capturedStatsRepos = append(capturedStatsRepos, r.URL.Query().Get("repo_id"))
+			mu.Unlock()
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"enabled":         true,
 				"tier2_enabled":   true,
@@ -635,6 +639,12 @@ func TestCompactionEmissionGatingDebounceAndProxyEndpoints(t *testing.T) {
 	assert.True(t, engStats.CompactionDraftPrewarm)
 	assert.True(t, engStats.CompactionDraftTier2)
 
+	reqCStatsAll := httptest.NewRequest(http.MethodGet, "/api/engine/compaction/stats?project_path="+url.QueryEscape(projDir), nil)
+	reqCStatsAll.Host = "127.0.0.1:7830"
+	recCStatsAll := httptest.NewRecorder()
+	h.ServeHTTP(recCStatsAll, reqCStatsAll)
+	require.Equal(t, http.StatusOK, recCStatsAll.Code)
+
 	reqCStats := httptest.NewRequest(http.MethodGet, "/api/engine/compaction/stats?repo_id=demo", nil)
 	reqCStats.Host = "127.0.0.1:7830"
 	recCStats := httptest.NewRecorder()
@@ -642,6 +652,9 @@ func TestCompactionEmissionGatingDebounceAndProxyEndpoints(t *testing.T) {
 	require.Equal(t, http.StatusOK, recCStats.Code)
 	assert.Contains(t, recCStats.Body.String(), `"compaction_draft_prewarm":true`)
 	assert.Contains(t, recCStats.Body.String(), `"compaction_draft_tier2":true`)
+	mu.Lock()
+	assert.Equal(t, []string{"", "demo"}, capturedStatsRepos)
+	mu.Unlock()
 
 	reqRollback := httptest.NewRequest(http.MethodPost, "/api/engine/compaction/rollback", strings.NewReader(`{"repo_id":"demo","clear_spool":true}`))
 	reqRollback.Host = "127.0.0.1:7830"

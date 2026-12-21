@@ -1036,12 +1036,9 @@ func handleEngineCompactionStats(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	repoID := strings.TrimSpace(r.URL.Query().Get("repo_id"))
-	if repoID == "" {
-		repoID = safeRepoSlug(r.URL.Query().Get("project_path"))
-	}
+	explicitRepoID := strings.TrimSpace(r.URL.Query().Get("repo_id"))
 	client := engineclient.New(cfg)
-	stats, err := client.GetCompactionStats(r.Context(), repoID)
+	stats, err := client.GetCompactionStats(r.Context(), explicitRepoID)
 	resp := engineCompactionStatsAPIResponse{
 		Enabled:                stats.Enabled,
 		Connected:              stats.Error == "",
