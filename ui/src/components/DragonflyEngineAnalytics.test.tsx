@@ -609,4 +609,222 @@ describe('DragonflyEngineAnalytics', () => {
     expect(text).toContain('46.7% (7/15)')
     expect(text).toContain('sess +6.00')
   })
+
+  it('renders KV Hash-Map Index toggle, SSD wear-life guidance, active entries, tokens saved, and Path A/A+/B hit+fallback counts', async () => {
+    vi.spyOn(api, 'engineStats').mockResolvedValue({
+      enabled: true,
+      connected: true,
+      mode: 'dynamic',
+      engine_url: 'http://127.0.0.1:8000',
+      project_repo_id: 'big-repo_1234abcd',
+      totals: {
+        repo_count: 1,
+        requests_served: 6,
+        total_completion_tokens: 920,
+        saved_decode_steps: 210,
+      },
+    })
+
+    vi.spyOn(api, 'engineCompactionStats').mockResolvedValue({
+      enabled: false,
+      connected: true,
+      compaction_draft_prewarm: false,
+      compaction_draft_tier2: false,
+      tier2_enabled: false,
+      active_overlays: 0,
+    })
+
+    vi.spyOn(api, 'engineKVIndexStats' as keyof typeof api).mockResolvedValue({
+      enabled: true,
+      connected: true,
+      kv_hashmap_index: true,
+      mode: 'path_a_plus',
+      active_tail_turns: 4,
+      specprefill_path_a_plus: true,
+      server_tool_loop: true,
+      inline_expand: false,
+      detached_ssd_fraction: 0.25,
+      entries_count: 342,
+      meta_bytes: 196608,
+      max_entries: 4096,
+      max_meta_bytes: 67108864,
+      detached_ssd_bytes: 2097152,
+      kv_index_hits_path_a: 18,
+      kv_index_hits_path_a_plus: 44,
+      kv_index_hits_path_b: 9,
+      kv_index_misses: 5,
+      kv_index_fallbacks_to_path_a: {
+        detached_chunk_miss: 2,
+        stale_hash: 1,
+      },
+      kv_index_stale_invalidations: 7,
+      kv_index_cycles_blocked: 2,
+      kv_index_tokens_saved: 48200,
+      avg_hydration_latency_ms: 1.84,
+    })
+
+    vi.spyOn(api, 'flags').mockResolvedValue({
+      flags: [
+        {
+          key: 'kv_hashmap_index',
+          env: 'DRAGONFLY_KV_HASHMAP_INDEX',
+          description: 'KV HashMap index bridge',
+          enabled: true,
+          default: false,
+          source: 'setting',
+          locked: false,
+          affects_tools: false,
+        },
+      ],
+    })
+
+    const setFlagSpy = vi.spyOn(api, 'setFlag').mockImplementation(async (key, enabled) => ({
+      status: 'ok',
+      flags: [
+        {
+          key: 'kv_hashmap_index',
+          env: 'DRAGONFLY_KV_HASHMAP_INDEX',
+          description: 'KV HashMap index bridge',
+          enabled: key === 'kv_hashmap_index' ? enabled : true,
+          default: false,
+          source: 'setting',
+          locked: false,
+          affects_tools: false,
+        },
+      ],
+    }))
+
+    await act(async () => {
+      root.render(
+        <ThemeProvider theme={dashboardTheme}>
+          <DragonflyEngineAnalytics projectPath="/Users/jason/big-repo" />
+        </ThemeProvider>,
+      )
+    })
+
+    const kvToggle = container.querySelector(
+      'input[aria-label="KV Hash-Map Index"]',
+    ) as HTMLInputElement | null
+    expect(kvToggle).not.toBeNull()
+    expect(kvToggle?.checked).toBe(true)
+
+    const text = container.textContent ?? ''
+    expect(text).toContain('KV Hash-Map Index')
+    expect(text).toContain('Path A/A+ adds zero extra KV SSD writes')
+    expect(text).toContain('Path B detached_chunk_v1 <= 25% of oMLX SSD cache')
+    expect(text).toContain('342')
+    expect(text).toContain('48,200')
+    expect(text).toContain('Path A: 18')
+    expect(text).toContain('Path A+: 44')
+    expect(text).toContain('Path B: 9')
+    expect(text).toContain('5 misses')
+    expect(text).toContain('detached_chunk_miss: 2')
+    expect(text).toContain('stale_hash: 1')
+    expect(text).toContain('7 stale invalidations')
+    expect(text).toContain('2 cycles blocked')
+
+    await act(async () => {
+      kvToggle?.click()
+    })
+    expect(setFlagSpy).toHaveBeenCalledWith('kv_hashmap_index', false)
+    expect(kvToggle?.checked).toBe(false)
+  })
+
+  it('shows engine-disabled warning and invalidates KV index entries on request', async () => {
+    vi.spyOn(api, 'engineStats').mockResolvedValue({
+      enabled: true,
+      connected: true,
+      mode: 'dynamic',
+      engine_url: 'http://127.0.0.1:8000',
+      project_repo_id: 'big-repo_1234abcd',
+      totals: {
+        repo_count: 1,
+        requests_served: 1,
+        total_completion_tokens: 120,
+        saved_decode_steps: 10,
+      },
+    })
+
+    vi.spyOn(api, 'engineCompactionStats').mockResolvedValue({
+      enabled: false,
+      connected: true,
+      compaction_draft_prewarm: false,
+      compaction_draft_tier2: false,
+      tier2_enabled: false,
+      active_overlays: 0,
+    })
+
+    vi.spyOn(api, 'engineKVIndexStats' as keyof typeof api).mockResolvedValue({
+      enabled: false,
+      connected: true,
+      kv_hashmap_index: true,
+      mode: 'off',
+      active_tail_turns: 4,
+      specprefill_path_a_plus: false,
+      server_tool_loop: false,
+      inline_expand: false,
+      detached_ssd_fraction: 0.25,
+      entries_count: 12,
+      meta_bytes: 4096,
+      max_entries: 4096,
+      max_meta_bytes: 67108864,
+      detached_ssd_bytes: 0,
+      kv_index_hits_path_a: 0,
+      kv_index_hits_path_a_plus: 0,
+      kv_index_hits_path_b: 0,
+      kv_index_misses: 0,
+      kv_index_stale_invalidations: 0,
+      kv_index_cycles_blocked: 0,
+      kv_index_tokens_saved: 0,
+      avg_hydration_latency_ms: 0,
+    })
+
+    vi.spyOn(api, 'flags').mockResolvedValue({
+      flags: [
+        {
+          key: 'kv_hashmap_index',
+          env: 'DRAGONFLY_KV_HASHMAP_INDEX',
+          description: 'KV HashMap index bridge',
+          enabled: true,
+          default: false,
+          source: 'setting',
+          locked: false,
+          affects_tools: false,
+        },
+      ],
+    })
+
+    const invalidateSpy = vi
+      .spyOn(api, 'engineKVIndexInvalidate' as keyof typeof api)
+      .mockResolvedValue({
+        enabled: true,
+        connected: true,
+        status: 'ok',
+        invalidated: 12,
+        entries_remaining: 0,
+      })
+
+    await act(async () => {
+      root.render(
+        <ThemeProvider theme={dashboardTheme}>
+          <DragonflyEngineAnalytics projectPath="/Users/jason/big-repo" />
+        </ThemeProvider>,
+      )
+    })
+
+    const text = container.textContent ?? ''
+    expect(text).toContain('Engine KV Index Off')
+    expect(text).toContain('KV index hydration is currently disabled on Dragonfly Engine')
+
+    const invBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Invalidate Index'),
+    )
+    expect(invBtn).toBeTruthy()
+    await act(async () => {
+      invBtn?.click()
+    })
+
+    expect(invalidateSpy).toHaveBeenCalledWith({ project_path: '/Users/jason/big-repo', all: true })
+    expect(container.textContent).toContain('Invalidated 12 KV index entries (0 remaining)')
+  })
 })
