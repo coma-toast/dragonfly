@@ -464,6 +464,7 @@ describe('DragonflyEngineAnalytics', () => {
 
     const text = container.textContent ?? ''
     expect(text).toContain('Compaction Draft')
+    expect(text).toContain('SSD wear:')
     expect(text).toContain('session_suffix')
     expect(text).toContain('4.50 tok/cycle')
     expect(text).toContain('2.10 tok/cycle')

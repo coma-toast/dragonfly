@@ -133,13 +133,13 @@ var registry = []Flag{
 	{
 		Key:         KeyCompactionDraftPrewarm,
 		Env:         "DRAGONFLY_COMPACTION_DRAFT_PREWARM",
-		Description: "Tier 1b compaction/handoff bundle emission: pushes sanitized context spans to Dragonfly Engine on compaction or handoff.",
+		Description: "Tier 1b compaction/handoff bundle emission: pushes 1.5s-debounced, SHA-256-deduped sanitized spans to Dragonfly Engine. Zero SSD writes during decode; Engine snapshots <= 64 MiB on compaction (< 100 MB/day, negligible SSD wear).",
 		Default:     false,
 	},
 	{
 		Key:         KeyCompactionDraftTier2,
 		Env:         "DRAGONFLY_COMPACTION_DRAFT_TIER2",
-		Description: "Tier 2 idle DFlash distillation staging: stages compaction bundles for asynchronous draft-model distillation when idle.",
+		Description: "Tier 2 idle DFlash distillation staging: stages rejected verify features in a <= 128 MiB/repo (.safetensors, 512 MiB max) ring spool and writes ~8-16 MiB LoRA adapters when idle (~0.5-4 GB/day heavy use; leave off for minimal SSD writes).",
 		Default:     false,
 	},
 	{

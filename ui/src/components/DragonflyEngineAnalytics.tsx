@@ -699,6 +699,10 @@ export function DragonflyEngineAnalytics({
                 </Stack>
               </Stack>
 
+              <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mb: 1.5 }}>
+                SSD wear: Prewarm (Tier 1b) runs in RAM during decode and writes ~0.3-2 MiB only on compaction/handoff (&lt;= 64 MiB cap, &lt; 100 MB/day). Tier 2 spools a &lt;= 128 MiB/repo .safetensors ring + idle LoRA adapters (~0.5-4 GB/day; keep off for minimal SSD writes).
+              </Typography>
+
               {prewarmEnabled && compactionStats?.connected && !compactionStats.enabled && (
                 <Alert severity="warning" sx={{ mb: 1.5 }}>
                   Compaction Draft Prewarm is enabled in Dragonfly, but Compaction Draft is currently disabled on Dragonfly Engine. Enable it in oMLX Settings (Compaction Draft) so emitted bundles are indexed.

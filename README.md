@@ -177,6 +177,18 @@ Screenshots render from Storybook fixtures (`make dashboard-screenshot`, `make v
 
 `AST_MCP_TIER` (default `complete`), `AST_MCP_CODE_MODE`, and `DRAGONFLY_MCP_TOOLS_CONFIG` / `AST_MCP_TOOLS_CONFIG` (`~/.dragonfly/tools.json`, falling back to `~/.astcache/tools.json`) are read at startup; feature flags apply live. A tool is listed only when its flag, `tools.json`, and tier all allow it ([`AGENTS.md`](AGENTS.md#tool-tiers-server-policy), [`skills/tools.json.example`](skills/tools.json.example), [`docs/handoff.md`](docs/handoff.md#feature-flags)).
 
+### Compaction Draft & SSD wear
+
+Both tiers default to **off**. Enable them in:
+- **Dragonfly (`:7830`) -> Analytics -> Compaction Draft** (or **Settings -> Feature Flags**: `compaction_draft_prewarm`, `compaction_draft_tier2`)
+- **oMLX Admin Dashboard (`/admin`) -> Settings -> Compaction Draft** (`Enable Compaction Draft`, `Enable Tier 2 Background Promotion`)
+
+| Mode | Decode-time SSD writes | Event / idle SSD writes | Disk cap | Typical daily writes | SSD wear impact |
+|---|---|---|---|---|---|
+| **Tier 1b (`compaction_draft_prewarm` + `compaction_draft_enabled`)** | None (RAM numpy arrays only) | ~0.3-2 MiB JSON only on compaction/handoff (1.5 s debounced + SHA-256 deduped) or 17th-session LRU eviction | <= 64 MiB (32 files) in `~/.omlx/cache/session_suffix/` | < 100 MB/day (~9-36 GB/year) | Negligible (< 0.01% of 600-1,200 TBW/year) |
+| **Tier 2 (`compaction_draft_tier2` + `compaction_draft_tier2_enabled`, experimental)** | Bounded FIFO ring spool for rejected verify features | ~8-16 MiB DFlash LoRA checkpoints during >= 30 s idle windows | <= 128 MiB/repo, 512 MiB global in `~/.omlx/cache/compaction_draft/` | ~0.5-4 GB/day heavy use | Moderate, bounded (~0.03%-0.25%/year of 600 TBW); leave off for minimal wear |
+| **Cold SSD KV Cache (oMLX `Hot Cache Only` off)** | Paged safetensors block offload | Persisted across restarts | Configured `ssd_cache_max_size` | ~10x-50x higher than Compaction Draft | Highest; enable oMLX **Cache -> Hot Cache Only** to eliminate KV cache SSD writes |
+
 ### Upgrading & rename migration
 
 Settings → **Updates** installs releases in place (`dragonfly.prev` backup), and **Restart now** quiesces and restarts (`AST_RESTART_STRATEGY`: `exec`/`spawn`/`exit`; [`docs/INSTALL.md`](docs/INSTALL.md#restarting)). From source: `git pull && make build`.
