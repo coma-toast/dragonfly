@@ -13,6 +13,9 @@ import type {
   DataDirMoveStatus,
   DocEntriesResponse,
   EngineAutofillResponse,
+  EngineKVIndexInvalidateRequest,
+  EngineKVIndexInvalidateResponse,
+  EngineKVIndexStats,
   EnginePrewarmResponse,
   EngineResetResponse,
   EngineStatsResponse,
@@ -493,6 +496,14 @@ export const api = {
     const q = p.toString()
     return get<CompactionStatsResponse>(`/api/engine/compaction/stats${q ? `?${q}` : ''}`)
   },
+  engineKVIndexStats: (opts?: { repoId?: string }) => {
+    const p = new URLSearchParams()
+    if (opts?.repoId) p.set('repo_id', opts.repoId)
+    const q = p.toString()
+    return get<EngineKVIndexStats>(`/api/engine/kv-index/stats${q ? `?${q}` : ''}`)
+  },
+  engineKVIndexInvalidate: (req: EngineKVIndexInvalidateRequest) =>
+    post<EngineKVIndexInvalidateResponse>('/api/engine/kv-index/invalidate', req),
   optimizeStatus: () => get<import('./types').OptStatusResponse>('/api/optimize/status'),
   optimizeAnalyze: (projectPath: string, opts?: { scope?: string; includeExported?: boolean }) =>
     post<import('./types').OptAnalyzeResponse>('/api/optimize/analyze', {

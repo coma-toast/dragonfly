@@ -37,9 +37,10 @@ import {
   XAxis,
   YAxis,
 } from 'recharts'
-import { api } from '../api/client'
+import { api, formatBytes } from '../api/client'
 import type {
   CompactionStatsResponse,
+  EngineKVIndexStats,
   EngineRecentRequest,
   EngineRepoReport,
   EngineStatsResponse,
@@ -52,6 +53,7 @@ type CompactionFlagKey = 'compaction_draft_prewarm' | 'compaction_draft_tier2'
 
 const COMPACTION_PREWARM_FLAG: CompactionFlagKey = 'compaction_draft_prewarm'
 const COMPACTION_TIER2_FLAG: CompactionFlagKey = 'compaction_draft_tier2'
+const KV_INDEX_FLAG = 'kv_hashmap_index'
 
 function pct(v?: number): string {
   return `${((v ?? 0) * 100).toFixed(1)}%`
@@ -115,6 +117,7 @@ export function DragonflyEngineAnalytics({
   const theme = useTheme()
   const [stats, setStats] = useState<EngineStatsResponse | null>(initialStats ?? null)
   const [compactionStats, setCompactionStats] = useState<CompactionStatsResponse | null>(null)
+  const [kvIndexStats, setKvIndexStats] = useState<EngineKVIndexStats | null>(null)
   const [flags, setFlags] = useState<FlagState[] | null>(null)
   const [flagPending, setFlagPending] = useState(false)
   const [loading, setLoading] = useState(!initialStats)
@@ -123,17 +126,24 @@ export function DragonflyEngineAnalytics({
   const [autoRefresh, setAutoRefresh] = useState(false)
   const [timelineMetric, setTimelineMetric] = useState<TimelineMetric>('tps')
   const [actionMsg, setActionMsg] = useState<{ severity: 'success' | 'error' | 'info'; text: string } | null>(null)
-  const [busyAction, setBusyAction] = useState<'prewarm' | 'reset' | null>(null)
+  const [busyAction, setBusyAction] = useState<'prewarm' | 'reset' | 'kv-invalidate' | null>(null)
   const [resetOpen, setResetOpen] = useState(false)
 
   const loadCompactionAndFlags = useCallback(
     async (repoId?: string) => {
+      const kvPromise = api
+        .engineKVIndexStats({ repoId: repoId || undefined })
+        .then((nextKVIndex) => {
+          if (nextKVIndex) setKvIndexStats(nextKVIndex)
+        })
+        .catch(() => null)
       const [nextCompaction, nextFlags] = await Promise.all([
         api.engineCompactionStats({ projectPath, repoId: repoId || undefined }).catch(() => null),
         api.flags().catch(() => null),
       ])
       if (nextCompaction) setCompactionStats(nextCompaction)
       if (nextFlags?.flags) setFlags(nextFlags.flags)
+      await kvPromise
     },
     [projectPath],
   )
@@ -143,12 +153,16 @@ export function DragonflyEngineAnalytics({
       const repoScope = selectedRepo || undefined
       const compactionReq = api.engineCompactionStats({ projectPath, repoId: repoScope }).catch(() => null)
       const flagsReq = api.flags().catch(() => null)
+      const kvIndexReq = api.engineKVIndexStats({ repoId: repoScope }).catch(() => null)
       const next = await api.engineStats({ projectPath })
       setStats(next)
       if (next.connected) {
         void Promise.all([compactionReq, flagsReq]).then(([nextCompaction, nextFlags]) => {
           if (nextCompaction) setCompactionStats(nextCompaction)
           if (nextFlags?.flags) setFlags(nextFlags.flags)
+        })
+        void kvIndexReq.then((nextKVIndex) => {
+          if (nextKVIndex) setKvIndexStats(nextKVIndex)
         })
       }
     } catch (e) {
@@ -334,6 +348,72 @@ export function DragonflyEngineAnalytics({
       setFlagPending(false)
     }
   }
+
+  const kvIndexFlag = flags?.find((f) => f.key === KV_INDEX_FLAG)
+  const kvIndexLocked = !!kvIndexFlag && (kvIndexFlag.locked || kvIndexFlag.source === 'env')
+  const kvIndexEnabled = kvIndexFlag?.enabled ?? kvIndexStats?.kv_hashmap_index ?? false
+
+  const handleToggleKVIndexFlag = async (nextEnabled: boolean) => {
+    if (flagPending || kvIndexLocked) return
+    const prevFlags = flags
+    const prevKV = kvIndexStats
+    setFlagPending(true)
+    if (flags) {
+      setFlags(flags.map((f) => (f.key === KV_INDEX_FLAG ? { ...f, enabled: nextEnabled, source: 'setting' } : f)))
+    }
+    if (kvIndexStats) {
+      setKvIndexStats({ ...kvIndexStats, kv_hashmap_index: nextEnabled })
+    }
+    try {
+      const res = await api.setFlag(KV_INDEX_FLAG, nextEnabled)
+      if (res.flags) setFlags(res.flags)
+      setActionMsg({
+        severity: 'success',
+        text: `KV Hash-Map Index ${nextEnabled ? 'enabled' : 'disabled'}`,
+      })
+    } catch (e) {
+      setFlags(prevFlags)
+      setKvIndexStats(prevKV)
+      setActionMsg({
+        severity: 'error',
+        text: e instanceof Error ? e.message : `Failed to update ${KV_INDEX_FLAG}`,
+      })
+    } finally {
+      setFlagPending(false)
+    }
+  }
+
+  const handleInvalidateKVIndex = async () => {
+    if (busyAction !== null) return
+    setBusyAction('kv-invalidate')
+    setActionMsg(null)
+    try {
+      const res = await api.engineKVIndexInvalidate({
+        ...(selectedRepo ? { repo_id: selectedRepo } : {}),
+        ...(projectPath ? { project_path: projectPath } : {}),
+        all: true,
+      })
+      await refresh()
+      setActionMsg({
+        severity: res.connected ? 'success' : 'error',
+        text: res.connected
+          ? `Invalidated ${fmtNum(res.invalidated)} KV index ${res.invalidated === 1 ? 'entry' : 'entries'} (${fmtNum(res.entries_remaining)} remaining)`
+          : res.error || 'KV index invalidation failed',
+      })
+    } catch (e) {
+      setActionMsg({
+        severity: 'error',
+        text: e instanceof Error ? e.message : 'KV index invalidation failed',
+      })
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const kvFallbackEntries = useMemo(
+    () => Object.entries(kvIndexStats?.kv_index_fallbacks_to_path_a ?? {}),
+    [kvIndexStats?.kv_index_fallbacks_to_path_a],
+  )
 
   const sessionSuffixStats = useMemo(() => {
     let reqCycles = 0
@@ -821,6 +901,135 @@ export function DragonflyEngineAnalytics({
                   </Typography>
                 )
               )}
+            </CardContent>
+          </Card>
+
+          <Card variant="outlined">
+            <CardContent>
+              <Stack
+                direction="row"
+                spacing={1.5}
+                useFlexGap
+                sx={{ alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', mb: 1.5 }}
+              >
+                <Stack direction="row" spacing={1} useFlexGap sx={{ alignItems: 'center', flexWrap: 'wrap' }}>
+                  <Typography variant="subtitle2">KV Hash-Map Index</Typography>
+                  <Chip
+                    size="small"
+                    color={kvIndexEnabled ? 'success' : 'default'}
+                    variant="outlined"
+                    label={kvIndexEnabled ? 'Index Active' : 'Index Off'}
+                  />
+                  {kvIndexStats?.connected && (
+                    <Chip
+                      size="small"
+                      color={kvIndexStats.enabled ? 'success' : 'warning'}
+                      variant="outlined"
+                      label={kvIndexStats.enabled ? 'Engine KV Index On' : 'Engine KV Index Off'}
+                    />
+                  )}
+                  {kvIndexStats?.mode && kvIndexStats.mode !== 'off' && (
+                    <Chip size="small" variant="outlined" label={`Mode: ${kvIndexStats.mode}`} />
+                  )}
+                  {kvIndexStats?.specprefill_path_a_plus && (
+                    <Chip size="small" color="info" variant="outlined" label="Path A+ SpecPrefill" />
+                  )}
+                </Stack>
+                <Stack direction="row" spacing={1.5} useFlexGap sx={{ alignItems: 'center', flexWrap: 'wrap' }}>
+                  <FormControlLabel
+                    control={
+                      <Switch
+                        size="small"
+                        checked={kvIndexEnabled}
+                        disabled={kvIndexLocked || flagPending}
+                        onChange={(_e, checked) => void handleToggleKVIndexFlag(checked)}
+                        slotProps={{ input: { 'aria-label': 'KV Hash-Map Index' } }}
+                      />
+                    }
+                    label={<Typography variant="body2">KV Hash-Map Index</Typography>}
+                  />
+                  <Button
+                    size="small"
+                    variant="outlined"
+                    color="warning"
+                    onClick={() => void handleInvalidateKVIndex()}
+                    disabled={busyAction !== null || !kvIndexStats?.connected}
+                  >
+                    {busyAction === 'kv-invalidate' ? 'Invalidating…' : 'Invalidate Index'}
+                  </Button>
+                </Stack>
+              </Stack>
+
+              <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mb: 1.5 }}>
+                SSD wear: Path A/A+ adds zero extra KV SSD writes (hydrates in RAM/KV tensors on demand). Path B detached_chunk_v1 &lt;= 25% of oMLX SSD cache ({((kvIndexStats?.detached_ssd_fraction ?? 0.25) * 100).toFixed(0)}% cap configured).
+              </Typography>
+
+              {kvIndexEnabled && kvIndexStats?.connected && !kvIndexStats.enabled && (
+                <Alert severity="warning" sx={{ mb: 1.5 }}>
+                  KV Hash-Map Index is enabled in Dragonfly, but KV index hydration is currently disabled on Dragonfly Engine. Enable it in oMLX Settings so Path A/A+ and Path B lookups are active.
+                </Alert>
+              )}
+
+              <Grid container spacing={1.5}>
+                <Grid size={{ xs: 12, md: 6 }}>
+                  <Table size="small">
+                    <TableBody>
+                      <TableRow>
+                        <TableCell>Active entries / metadata</TableCell>
+                        <TableCell align="right" sx={{ fontVariantNumeric: 'tabular-nums' }}>
+                          {fmtNum(kvIndexStats?.entries_count)}
+                          {kvIndexStats?.max_entries ? ` / ${fmtNum(kvIndexStats.max_entries)}` : ''} entries ·{' '}
+                          {formatBytes(kvIndexStats?.meta_bytes ?? 0)}
+                          {kvIndexStats?.max_meta_bytes ? ` / ${formatBytes(kvIndexStats.max_meta_bytes)}` : ''}
+                        </TableCell>
+                      </TableRow>
+                      <TableRow>
+                        <TableCell>Tokens saved / hydration latency</TableCell>
+                        <TableCell align="right" sx={{ fontVariantNumeric: 'tabular-nums' }}>
+                          {fmtNum(kvIndexStats?.kv_index_tokens_saved)} tokens saved ·{' '}
+                          {(kvIndexStats?.avg_hydration_latency_ms ?? 0).toFixed(2)} ms avg
+                        </TableCell>
+                      </TableRow>
+                      <TableRow>
+                        <TableCell>Detached SSD / active tail</TableCell>
+                        <TableCell align="right" sx={{ fontVariantNumeric: 'tabular-nums' }}>
+                          {formatBytes(kvIndexStats?.detached_ssd_bytes ?? 0)} ·{' '}
+                          {kvIndexStats?.active_tail_turns ?? 0} tail turns
+                        </TableCell>
+                      </TableRow>
+                    </TableBody>
+                  </Table>
+                </Grid>
+                <Grid size={{ xs: 12, md: 6 }}>
+                  <Table size="small">
+                    <TableBody>
+                      <TableRow>
+                        <TableCell>Path A / A+ / B hits</TableCell>
+                        <TableCell align="right" sx={{ fontVariantNumeric: 'tabular-nums' }}>
+                          Path A: {fmtNum(kvIndexStats?.kv_index_hits_path_a)} · Path A+:{' '}
+                          {fmtNum(kvIndexStats?.kv_index_hits_path_a_plus)} · Path B:{' '}
+                          {fmtNum(kvIndexStats?.kv_index_hits_path_b)} · {fmtNum(kvIndexStats?.kv_index_misses)} misses
+                        </TableCell>
+                      </TableRow>
+                      <TableRow>
+                        <TableCell>Invalidations / cycle guards</TableCell>
+                        <TableCell align="right" sx={{ fontVariantNumeric: 'tabular-nums' }}>
+                          {fmtNum(kvIndexStats?.kv_index_stale_invalidations)} stale invalidations ·{' '}
+                          {fmtNum(kvIndexStats?.kv_index_cycles_blocked)} cycles blocked
+                        </TableCell>
+                      </TableRow>
+                      <TableRow>
+                        <TableCell>Fallbacks to Path A</TableCell>
+                        <TableCell align="right" sx={{ fontVariantNumeric: 'tabular-nums' }}>
+                          {kvFallbackEntries.length > 0
+                            ? kvFallbackEntries.map(([reason, count]) => `${reason}: ${fmtNum(count)}`).join(' · ')
+                            : 'None'}
+                        </TableCell>
+                      </TableRow>
+                    </TableBody>
+                  </Table>
+                </Grid>
+              </Grid>
             </CardContent>
           </Card>
 
