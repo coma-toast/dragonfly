@@ -70,5 +70,6 @@ func indexPlaintextFile(filePath, projectPath string) (count, fullTokens, skelet
 	}
 	search.Cache.DeleteByFile(filePath, projectPath)
 	notifyIndexCommitted(projectPath)
+	NotifyFileCommitted(filePath, projectPath, false)
 	return 1, fullTokens, skeletonTokens, nil
 }

@@ -280,3 +280,16 @@ func TestCompactionDraftFlagsDefaultOff(t *testing.T) {
 	assert.True(t, Enabled(KeyCompactionDraftPrewarm))
 	assert.True(t, Enabled(KeyCompactionDraftTier2))
 }
+
+func TestKVHashMapIndexFlagDefaultOff(t *testing.T) {
+	setup(t)
+	assert.False(t, Enabled(KeyKVHashMapIndex))
+	st := stateOf(t, KeyKVHashMapIndex)
+	assert.Equal(t, "DRAGONFLY_KV_HASHMAP_INDEX", st.Env)
+	assert.False(t, st.Default)
+	assert.Contains(t, st.Description, "25%")
+
+	t.Setenv("DRAGONFLY_KV_HASHMAP_INDEX", "true")
+	Reload()
+	assert.True(t, Enabled(KeyKVHashMapIndex))
+}

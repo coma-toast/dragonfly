@@ -1104,3 +1104,483 @@ func handleEngineCompactionRollback(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = json.NewEncoder(w).Encode(resp)
 }
+
+var (
+	kvIndexHookOnce sync.Once
+	kvIndexMu       sync.Mutex
+	kvIndexDebounce = 500 * time.Millisecond
+	kvIndexTimers   = map[string]*time.Timer{}
+)
+
+func setKVIndexDebounceForTest(d time.Duration) func() {
+	kvIndexMu.Lock()
+	old := kvIndexDebounce
+	kvIndexDebounce = d
+	kvIndexMu.Unlock()
+	return func() {
+		kvIndexMu.Lock()
+		kvIndexDebounce = old
+		for k, t := range kvIndexTimers {
+			t.Stop()
+			delete(kvIndexTimers, k)
+		}
+		kvIndexMu.Unlock()
+	}
+}
+
+// RegisterKVIndexHooks wires indexer file change/removal and context-note edit/flush/evict
+// callbacks to emit debounced, fail-open KV index invalidations when kv_hashmap_index is enabled.
+func RegisterKVIndexHooks() {
+	kvIndexHookOnce.Do(func() {
+		indexer.RegisterFileHook(scheduleKVIndexFileInvalidation)
+		contextnotes.RegisterMutationHook(scheduleKVIndexContextInvalidation)
+	})
+}
+
+func scheduleKVIndexInvalidation(dedupKey string, req engineclient.KVIndexInvalidateRequest) {
+	if !flags.Enabled(flags.KeyKVHashMapIndex) || !flags.Enabled(flags.KeyDragonflyEngine) {
+		return
+	}
+	kvIndexMu.Lock()
+	delay := kvIndexDebounce
+	if t, ok := kvIndexTimers[dedupKey]; ok {
+		t.Stop()
+	}
+	kvIndexTimers[dedupKey] = time.AfterFunc(delay, func() {
+		kvIndexMu.Lock()
+		delete(kvIndexTimers, dedupKey)
+		kvIndexMu.Unlock()
+
+		if !flags.Enabled(flags.KeyKVHashMapIndex) {
+			return
+		}
+		client := engineClientFromSettings()
+		if !client.Enabled() {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := client.InvalidateKVIndex(ctx, req); err != nil {
+			logger.Debug("KV index invalidation failed open", "key", req.Key, "file_path", req.FilePath, "error", err)
+		}
+	})
+	kvIndexMu.Unlock()
+}
+
+func scheduleKVIndexFileInvalidation(filePath, projectPath string, _ bool) {
+	if !flags.Enabled(flags.KeyKVHashMapIndex) || !flags.Enabled(flags.KeyDragonflyEngine) {
+		return
+	}
+	cleanRoot := strings.TrimSpace(projectPath)
+	if cleanRoot != "" {
+		cleanRoot = filepath.Clean(cleanRoot)
+	}
+	var ign *ignorefiles.Matcher
+	if cleanRoot != "" && cleanRoot != "." {
+		ign = ignorefiles.New(cleanRoot, []string{"node_modules", ".git", "vendor"})
+	}
+	relSlash, skip := isSecretOrIgnoredPath(cleanRoot, filePath, ign)
+	if skip || relSlash == "" {
+		return
+	}
+	repoID := safeRepoSlug(cleanRoot)
+	scheduleKVIndexInvalidation("file:"+repoID+":"+relSlash, engineclient.KVIndexInvalidateRequest{
+		FilePath: relSlash,
+		RepoID:   repoID,
+	})
+}
+
+func scheduleKVIndexContextInvalidation(ref, sessionID, projectPath, _ string) {
+	if !flags.Enabled(flags.KeyKVHashMapIndex) || !flags.Enabled(flags.KeyDragonflyEngine) || strings.TrimSpace(ref) == "" {
+		return
+	}
+	scheduleKVIndexInvalidation("ctx:"+ref, engineclient.KVIndexInvalidateRequest{
+		Key:       "ctx:" + ref,
+		SessionID: sessionID,
+		RepoID:    safeRepoSlug(projectPath),
+	})
+}
+
+type engineKVIndexResolveRequest struct {
+	Key          string `json:"key"`
+	SessionID    string `json:"session_id"`
+	ProjectPath  string `json:"project_path"`
+	Mode         string `json:"mode"`
+	StartLine    int    `json:"start_line"`
+	EndLine      int    `json:"end_line"`
+	RepairReason string `json:"repair_reason"`
+}
+
+type engineKVIndexResolveResponse struct {
+	Status        string `json:"status"`
+	Key           string `json:"key,omitempty"`
+	Found         bool   `json:"found"`
+	Expired       bool   `json:"expired"`
+	ExpiredRef    string `json:"expired_ref,omitempty"`
+	Label         string `json:"label,omitempty"`
+	FilePath      string `json:"file_path,omitempty"`
+	StartLine     int    `json:"start_line,omitempty"`
+	EndLine       int    `json:"end_line,omitempty"`
+	Content       string `json:"content,omitempty"`
+	ContentSHA256 string `json:"content_sha256,omitempty"`
+	TokenEst      int    `json:"token_est,omitempty"`
+	Redacted      bool   `json:"redacted,omitempty"`
+	Error         string `json:"error,omitempty"`
+}
+
+func firstNonEmptyStr(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func handleEngineKVIndexResolve(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if r.Body == nil {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(engineKVIndexResolveResponse{Status: "error", Error: "request body is required"})
+		return
+	}
+	var reqBody engineKVIndexResolveRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&reqBody); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(engineKVIndexResolveResponse{Status: "error", Error: "invalid json: " + err.Error()})
+		return
+	}
+	key := strings.TrimSpace(reqBody.Key)
+	sessionID := strings.TrimSpace(reqBody.SessionID)
+	projectPath := strings.TrimSpace(reqBody.ProjectPath)
+	if projectPath != "" {
+		projectPath = filepath.Clean(projectPath)
+	}
+	repairReason := strings.TrimSpace(reqBody.RepairReason)
+
+	switch {
+	case strings.HasPrefix(key, "ctx:"):
+		ref := strings.TrimSpace(strings.TrimPrefix(key, "ctx:"))
+		if ref == "" {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(engineKVIndexResolveResponse{Status: "error", Key: key, Error: "ctx ref is required"})
+			return
+		}
+		res, err := contextnotes.Fetch([]string{ref}, sessionID, repairReason)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(engineKVIndexResolveResponse{Status: "error", Key: key, Error: err.Error()})
+			return
+		}
+		if len(res.Expired) > 0 {
+			_ = contextnotes.ReportKvRepairEvent(contextnotes.ReportEventInput{
+				Reason:      repairReason,
+				Outcome:     "expired",
+				SessionID:   sessionID,
+				ProjectPath: projectPath,
+				Ref:         ref,
+				Detail:      res.Expired[0].Tool,
+			})
+			_ = json.NewEncoder(w).Encode(engineKVIndexResolveResponse{
+				Status:     "expired",
+				Key:        key,
+				Found:      false,
+				Expired:    true,
+				ExpiredRef: ref,
+			})
+			return
+		}
+		if len(res.Notes) == 0 {
+			_ = json.NewEncoder(w).Encode(engineKVIndexResolveResponse{
+				Status: "not_found",
+				Key:    key,
+				Found:  false,
+			})
+			return
+		}
+		note := res.Notes[0]
+		redacted, types := memory.RedactText(note.Content)
+		changed := len(types) > 0 || redacted != note.Content
+		sum := sha256.Sum256([]byte(redacted))
+		shaHex := hex.EncodeToString(sum[:])
+		if repairReason != "" {
+			_ = contextnotes.ReportKvRepairEvent(contextnotes.ReportEventInput{
+				Reason:      repairReason,
+				Outcome:     "success",
+				SessionID:   firstNonEmptyStr(sessionID, note.SessionID),
+				ProjectPath: firstNonEmptyStr(projectPath, note.ProjectPath),
+				Ref:         note.Ref,
+				TokenEst:    note.TokenEst,
+			})
+		}
+		_ = json.NewEncoder(w).Encode(engineKVIndexResolveResponse{
+			Status:        "ok",
+			Key:           key,
+			Found:         true,
+			Expired:       false,
+			Label:         note.Label,
+			Content:       redacted,
+			ContentSHA256: shaHex,
+			TokenEst:      note.TokenEst,
+			Redacted:      changed,
+		})
+
+	case strings.HasPrefix(key, "sym:"):
+		proj, fqn, ok := strings.Cut(strings.TrimPrefix(key, "sym:"), ":")
+		proj = strings.TrimSpace(proj)
+		fqn = strings.TrimSpace(fqn)
+		if !ok || fqn == "" {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(engineKVIndexResolveResponse{Status: "error", Key: key, Error: "invalid sym key"})
+			return
+		}
+		conn, err := db.IndexReader()
+		if err != nil {
+			_ = json.NewEncoder(w).Encode(engineKVIndexResolveResponse{Status: "not_found", Key: key, Found: false, Error: err.Error()})
+			return
+		}
+		var query string
+		var args []any
+		if projectPath != "" {
+			query = `SELECT file, COALESCE(project_path,''), COALESCE(fqn,''), name, COALESCE(start_line,0), COALESCE(end_line,0)
+				FROM symbols WHERE project_path = ? AND (fqn = ? OR name = ?) ORDER BY fqn = ? DESC, id ASC LIMIT 20`
+			args = []any{projectPath, fqn, fqn, fqn}
+		} else {
+			query = `SELECT file, COALESCE(project_path,''), COALESCE(fqn,''), name, COALESCE(start_line,0), COALESCE(end_line,0)
+				FROM symbols WHERE (fqn = ? OR name = ?) ORDER BY fqn = ? DESC, id ASC LIMIT 50`
+			args = []any{fqn, fqn, fqn}
+		}
+		rows, err := conn.QueryContext(r.Context(), query, args...)
+		if err != nil {
+			_ = json.NewEncoder(w).Encode(engineKVIndexResolveResponse{Status: "not_found", Key: key, Found: false, Error: err.Error()})
+			return
+		}
+		var symFile, symProj, symFQN, symName string
+		var sLine, eLine int
+		var matched bool
+		for rows.Next() {
+			var f, p, qn, nm string
+			var sl, el int
+			if rows.Scan(&f, &p, &qn, &nm, &sl, &el) != nil {
+				continue
+			}
+			if projectPath == "" && proj != "" && safeRepoSlug(p) != proj && p != proj {
+				continue
+			}
+			symFile, symProj, symFQN, symName, sLine, eLine = f, p, qn, nm, sl, el
+			matched = true
+			break
+		}
+		rows.Close()
+		if !matched {
+			_ = json.NewEncoder(w).Encode(engineKVIndexResolveResponse{Status: "not_found", Key: key, Found: false})
+			return
+		}
+		cleanRoot := firstNonEmptyStr(symProj, projectPath)
+		if cleanRoot != "" {
+			cleanRoot = filepath.Clean(cleanRoot)
+		}
+		absFile := symFile
+		if !filepath.IsAbs(absFile) && cleanRoot != "" {
+			absFile = filepath.Join(cleanRoot, absFile)
+		}
+		absFile = filepath.Clean(absFile)
+		var ign *ignorefiles.Matcher
+		if cleanRoot != "" && cleanRoot != "." {
+			ign = ignorefiles.New(cleanRoot, []string{"node_modules", ".git", "vendor"})
+		}
+		relPath, skip := isSecretOrIgnoredPath(cleanRoot, absFile, ign)
+		if skip {
+			_ = json.NewEncoder(w).Encode(engineKVIndexResolveResponse{Status: "not_found", Key: key, Found: false})
+			return
+		}
+		rawBytes, err := os.ReadFile(absFile)
+		if err != nil {
+			_ = json.NewEncoder(w).Encode(engineKVIndexResolveResponse{Status: "not_found", Key: key, Found: false})
+			return
+		}
+		lines := strings.Split(string(rawBytes), "\n")
+		if sLine <= 0 {
+			sLine = 1
+		}
+		if eLine <= 0 || eLine > len(lines) {
+			eLine = len(lines)
+		}
+		if strings.EqualFold(strings.TrimSpace(reqBody.Mode), "lines") {
+			if reqBody.StartLine > 0 && reqBody.StartLine > sLine {
+				sLine = reqBody.StartLine
+			}
+			if reqBody.EndLine > 0 && reqBody.EndLine < eLine {
+				eLine = reqBody.EndLine
+			}
+		}
+		if sLine < 1 || sLine > len(lines) || eLine < sLine {
+			_ = json.NewEncoder(w).Encode(engineKVIndexResolveResponse{Status: "not_found", Key: key, Found: false})
+			return
+		}
+		rawContent := strings.Join(lines[sLine-1:eLine], "\n")
+		redacted, types := memory.RedactText(rawContent)
+		changed := len(types) > 0 || redacted != rawContent
+		sum := sha256.Sum256([]byte(redacted))
+		shaHex := hex.EncodeToString(sum[:])
+		_ = json.NewEncoder(w).Encode(engineKVIndexResolveResponse{
+			Status:        "ok",
+			Key:           key,
+			Found:         true,
+			Expired:       false,
+			Label:         firstNonEmptyStr(symFQN, fqn, symName),
+			FilePath:      relPath,
+			StartLine:     sLine,
+			EndLine:       eLine,
+			Content:       redacted,
+			ContentSHA256: shaHex,
+			Redacted:      changed,
+		})
+
+	default:
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(engineKVIndexResolveResponse{
+			Status: "error",
+			Key:    key,
+			Found:  false,
+			Error:  "key must start with ctx: or sym:",
+		})
+	}
+}
+
+type engineKVIndexStatsAPIResponse struct {
+	Enabled               bool           `json:"enabled"`
+	Connected             bool           `json:"connected"`
+	KVHashMapIndex        bool           `json:"kv_hashmap_index"`
+	Mode                  string         `json:"mode,omitempty"`
+	ActiveTailTurns       int            `json:"active_tail_turns"`
+	SpecPrefillPathAPlus  bool           `json:"specprefill_path_a_plus"`
+	ServerToolLoop        bool           `json:"server_tool_loop"`
+	InlineExpand          bool           `json:"inline_expand"`
+	DetachedSSDFraction   float64        `json:"detached_ssd_fraction"`
+	EntriesCount          int            `json:"entries_count"`
+	MetaBytes             int64          `json:"meta_bytes"`
+	MaxEntries            int            `json:"max_entries"`
+	MaxMetaBytes          int64          `json:"max_meta_bytes"`
+	DetachedSSDBytes      int64          `json:"detached_ssd_bytes"`
+	KVIndexHitsPathA      int            `json:"kv_index_hits_path_a"`
+	KVIndexHitsPathAPlus  int            `json:"kv_index_hits_path_a_plus"`
+	KVIndexHitsPathB      int            `json:"kv_index_hits_path_b"`
+	KVIndexMisses         int            `json:"kv_index_misses"`
+	KVIndexFallbacksPathA map[string]int `json:"kv_index_fallbacks_to_path_a,omitempty"`
+	KVIndexStaleInvals    int            `json:"kv_index_stale_invalidations"`
+	KVIndexCyclesBlocked  int            `json:"kv_index_cycles_blocked"`
+	KVIndexTokensSaved    int            `json:"kv_index_tokens_saved"`
+	AvgHydrationLatencyMs float64        `json:"avg_hydration_latency_ms"`
+	Error                 string         `json:"error,omitempty"`
+}
+
+type engineKVIndexInvalidateAPIRequest struct {
+	engineclient.KVIndexInvalidateRequest
+	ProjectPath string `json:"project_path"`
+}
+
+type engineKVIndexInvalidateAPIResponse struct {
+	Enabled          bool   `json:"enabled"`
+	Connected        bool   `json:"connected"`
+	Status           string `json:"status"`
+	Invalidated      int    `json:"invalidated"`
+	EntriesRemaining int    `json:"entries_remaining"`
+	Error            string `json:"error,omitempty"`
+}
+
+func handleEngineKVIndexStats(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	kvFlag := flags.Enabled(flags.KeyKVHashMapIndex)
+	cfg := engineConfigFromSettings()
+	if !cfg.Enabled || cfg.BaseURL == "" {
+		_ = json.NewEncoder(w).Encode(engineKVIndexStatsAPIResponse{
+			Enabled:        false,
+			Connected:      false,
+			KVHashMapIndex: kvFlag,
+		})
+		return
+	}
+	explicitRepoID := strings.TrimSpace(r.URL.Query().Get("repo_id"))
+	client := engineclient.New(cfg)
+	stats, err := client.GetKVIndexStats(r.Context(), explicitRepoID)
+	resp := engineKVIndexStatsAPIResponse{
+		Enabled:               stats.Enabled,
+		Connected:             stats.Error == "" && err == nil,
+		KVHashMapIndex:        kvFlag,
+		Mode:                  stats.Mode,
+		ActiveTailTurns:       stats.ActiveTailTurns,
+		SpecPrefillPathAPlus:  stats.SpecPrefillPathAPlus,
+		ServerToolLoop:        stats.ServerToolLoop,
+		InlineExpand:          stats.InlineExpand,
+		DetachedSSDFraction:   stats.DetachedSSDFraction,
+		EntriesCount:          stats.EntriesCount,
+		MetaBytes:             stats.MetaBytes,
+		MaxEntries:            stats.MaxEntries,
+		MaxMetaBytes:          stats.MaxMetaBytes,
+		DetachedSSDBytes:      stats.DetachedSSDBytes,
+		KVIndexHitsPathA:      stats.KVIndexHitsPathA,
+		KVIndexHitsPathAPlus:  stats.KVIndexHitsPathAPlus,
+		KVIndexHitsPathB:      stats.KVIndexHitsPathB,
+		KVIndexMisses:         stats.KVIndexMisses,
+		KVIndexFallbacksPathA: stats.KVIndexFallbacksPathA,
+		KVIndexStaleInvals:    stats.KVIndexStaleInvals,
+		KVIndexCyclesBlocked:  stats.KVIndexCyclesBlocked,
+		KVIndexTokensSaved:    stats.KVIndexTokensSaved,
+		AvgHydrationLatencyMs: stats.AvgHydrationLatencyMs,
+		Error:                 stats.Error,
+	}
+	if err != nil && resp.Error == "" {
+		resp.Error = err.Error()
+		resp.Connected = false
+	}
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+func handleEngineKVIndexInvalidate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	var reqBody engineKVIndexInvalidateAPIRequest
+	if r.Body != nil {
+		_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&reqBody)
+	}
+	if strings.TrimSpace(reqBody.RepoID) == "" && strings.TrimSpace(reqBody.ProjectPath) != "" {
+		reqBody.RepoID = safeRepoSlug(reqBody.ProjectPath)
+	}
+	cfg := engineConfigFromSettings()
+	if !cfg.Enabled || cfg.BaseURL == "" {
+		_ = json.NewEncoder(w).Encode(engineKVIndexInvalidateAPIResponse{
+			Enabled:   cfg.Enabled,
+			Connected: false,
+			Status:    "standalone",
+		})
+		return
+	}
+	client := engineclient.New(cfg)
+	out, err := client.InvalidateKVIndex(r.Context(), reqBody.KVIndexInvalidateRequest)
+	resp := engineKVIndexInvalidateAPIResponse{
+		Enabled:          true,
+		Connected:        out.Status != "" && err == nil,
+		Status:           out.Status,
+		Invalidated:      out.Invalidated,
+		EntriesRemaining: out.EntriesRemaining,
+	}
+	if resp.Status == "" {
+		resp.Status = "unavailable"
+	}
+	if err != nil {
+		resp.Error = err.Error()
+	}
+	_ = json.NewEncoder(w).Encode(resp)
+}

@@ -88,7 +88,7 @@ func normalizeRepairReason(reason string) string {
 
 func normalizeRepairOutcome(outcome string) string {
 	switch strings.ToLower(strings.TrimSpace(outcome)) {
-	case "success", "failed", "skipped":
+	case "success", "failed", "skipped", "expired":
 		return strings.ToLower(strings.TrimSpace(outcome))
 	default:
 		return ""

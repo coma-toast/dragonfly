@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/coma-toast/dragonfly/internal/db"
@@ -25,7 +26,7 @@ const (
 	selectNoteByRefQuery = `SELECT ref, session_id, COALESCE(project_path,''), COALESCE(label,''), content,
 		COALESCE(tags,''), COALESCE(kind,''), COALESCE(metadata_json,''), token_est, access_count, created_at, COALESCE(last_accessed_at,'')
 		FROM context_notes WHERE ref = ?`
-	selectNoteOwnerQuery       = `SELECT session_id, token_est FROM context_notes WHERE ref = ?`
+	selectNoteOwnerQuery       = `SELECT session_id, COALESCE(project_path,''), token_est FROM context_notes WHERE ref = ?`
 	deleteNoteQuery            = `DELETE FROM context_notes WHERE ref = ?`
 	selectSessionNoteRefsQuery = `SELECT ref, token_est FROM context_notes WHERE session_id = ?`
 	selectAllNoteRefsQuery     = `SELECT ref FROM context_notes`
@@ -250,7 +251,7 @@ func evictSessionLRU(sessionID string, needTokens int, lim Limits) ([]string, er
 			return evicted, limitErr
 		}
 		// Stop on a failed delete: the same note would come back as the oldest.
-		if _, _, _, err := deleteRefs([]string{ref}, ""); err != nil {
+		if _, _, _, err := deleteRefsWithOp([]string{ref}, "", "evict"); err != nil {
 			return evicted, errs.WrapMessage("failed to evict note", err, "ref", ref)
 		}
 		evicted = append(evicted, ref)
@@ -279,14 +280,46 @@ func noteByRef(ref string) (Note, error) {
 	return scanNote(row)
 }
 
-// deleteRefs deletes the given notes, only sessionID's when it is set. Their
+var (
+	mutationHooksMu sync.RWMutex
+	mutationHooks   []func(ref, sessionID, projectPath, op string)
+)
+
+// RegisterMutationHook registers an optional non-blocking callback invoked after
+// a context note is edited, flushed, or evicted.
+func RegisterMutationHook(fn func(ref, sessionID, projectPath, op string)) {
+	if fn == nil {
+		return
+	}
+	mutationHooksMu.Lock()
+	mutationHooks = append(mutationHooks, fn)
+	mutationHooksMu.Unlock()
+}
+
+func emitMutation(ref, sessionID, projectPath, op string) {
+	if ref == "" {
+		return
+	}
+	mutationHooksMu.RLock()
+	hooks := append([]func(string, string, string, string){}, mutationHooks...)
+	mutationHooksMu.RUnlock()
+	for _, fn := range hooks {
+		go fn(ref, sessionID, projectPath, op)
+	}
+}
+
+func deleteRefs(refs []string, sessionID string) (tokensFreed int, count int, sessions map[string]int, err error) {
+	return deleteRefsWithOp(refs, sessionID, "flush")
+}
+
+// deleteRefsWithOp deletes the given notes, only sessionID's when it is set. Their
 // vectors live in index.db and are deleted first, in one index write: if that
 // fails (a WAL quiesce gates index writes), no note is deleted, so nothing is
 // left with an orphaned vector and the caller can retry.
-func deleteRefs(refs []string, sessionID string) (tokensFreed int, count int, sessions map[string]int, err error) {
+func deleteRefsWithOp(refs []string, sessionID, op string) (tokensFreed int, count int, sessions map[string]int, err error) {
 	type target struct {
-		ref, sid string
-		tok      int
+		ref, sid, proj string
+		tok            int
 	}
 	var targets []target
 	var keys []string
@@ -295,15 +328,15 @@ func deleteRefs(refs []string, sessionID string) (tokensFreed int, count int, se
 		if ref == "" {
 			continue
 		}
-		var sid string
+		var sid, proj string
 		var tok int
-		if err := db.ContextDB.QueryRow(selectNoteOwnerQuery, ref).Scan(&sid, &tok); err != nil {
+		if err := db.ContextDB.QueryRow(selectNoteOwnerQuery, ref).Scan(&sid, &proj, &tok); err != nil {
 			continue
 		}
 		if sessionID != "" && sid != sessionID {
 			continue
 		}
-		targets = append(targets, target{ref, sid, tok})
+		targets = append(targets, target{ref, sid, proj, tok})
 		keys = append(keys, noteVectorKey(ref))
 	}
 	sessions = map[string]int{}
@@ -322,6 +355,7 @@ func deleteRefs(refs []string, sessionID string) (tokensFreed int, count int, se
 		count++
 		sessions[t.sid] += t.tok
 		adjustSessionStore(t.sid, -1, -t.tok)
+		emitMutation(t.ref, t.sid, t.proj, op)
 	}
 	return tokensFreed, count, sessions, nil
 }

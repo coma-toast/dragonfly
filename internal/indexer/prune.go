@@ -69,6 +69,7 @@ func PurgeFile(filePath, projectPath string) error {
 		OnFilePurged(filePath, projectPath)
 	}
 	notifyIndexCommitted(projectPath)
+	NotifyFileCommitted(filePath, projectPath, true)
 	return nil
 }
 

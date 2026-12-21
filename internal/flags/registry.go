@@ -20,6 +20,7 @@ const (
 	KeyDragonflyEngine        = "feature_dragonfly_engine"
 	KeyCompactionDraftPrewarm = "compaction_draft_prewarm"
 	KeyCompactionDraftTier2   = "compaction_draft_tier2"
+	KeyKVHashMapIndex         = "kv_hashmap_index"
 	KeyNgramOptimizer         = "feature_ngram_optimizer"
 	KeyAutoNgramConventions   = "feature_auto_ngram_conventions"
 	KeySymbolCodec            = "feature_symbol_codec"
@@ -140,6 +141,12 @@ var registry = []Flag{
 		Key:         KeyCompactionDraftTier2,
 		Env:         "DRAGONFLY_COMPACTION_DRAFT_TIER2",
 		Description: "Tier 2 idle DFlash distillation staging: stages rejected verify features in a <= 128 MiB/repo (.safetensors, 512 MiB max) ring spool and writes ~8-16 MiB LoRA adapters when idle (~0.5-4 GB/day heavy use; leave off for minimal SSD writes).",
+		Default:     false,
+	},
+	{
+		Key:         KeyKVHashMapIndex,
+		Env:         "DRAGONFLY_KV_HASHMAP_INDEX",
+		Description: "KV HashMap index bridge: enables loopback symbol/context hydration and stale invalidation hooks for Dragonfly Engine. Path A/A+ adds zero extra KV SSD writes; optional Path B detached chunks are capped at <=25% of oMLX SSD cache.",
 		Default:     false,
 	},
 	{

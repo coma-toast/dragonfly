@@ -111,5 +111,6 @@ func IndexFishFile(filePath, projectPath string) (count, fullTokens, skeletonTok
 	}
 	search.Cache.DeleteByFile(filePath, projectPath)
 	notifyIndexCommitted(projectPath)
+	NotifyFileCommitted(filePath, projectPath, false)
 	return count, 0, 0, nil
 }

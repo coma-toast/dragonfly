@@ -527,6 +527,7 @@ func indexMarkdownFile(filePath, projectPath string) (count, fullTokens, skeleto
 	search.Cache.DeleteByFile(filePath, projectPath)
 	db.InvalidateSummariesForFile(filePath, projectPath)
 	notifyIndexCommitted(projectPath)
+	NotifyFileCommitted(filePath, projectPath, false)
 	return count, fullTokens, skeletonTokens, nil
 }
 
@@ -659,6 +660,7 @@ func IndexFile(filePath, projectPath string) (count, fullTokens, skeletonTokens 
 	search.Cache.DeleteByFile(filePath, projectPath)
 	db.InvalidateSummariesForFile(filePath, projectPath)
 	notifyIndexCommitted(projectPath)
+	NotifyFileCommitted(filePath, projectPath, false)
 	return count, fullTokens, skeletonTokens, nil
 }
 
