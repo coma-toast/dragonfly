@@ -286,3 +286,89 @@ func TestCompactionClientAndCircuitBreaker(t *testing.T) {
 		assert.Equal(t, true, gotRollback["clear_spool"])
 	})
 }
+
+func TestKVIndexClientAndCircuitBreaker(t *testing.T) {
+	t.Run("disabled client makes zero HTTP calls for kv-index methods", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		c := New(Config{Enabled: false, BaseURL: srv.URL, Timeout: 200 * time.Millisecond})
+		st, err := c.GetKVIndexStats(context.Background(), "repo-1")
+		require.NoError(t, err)
+		assert.False(t, st.Enabled)
+
+		inv, err := c.InvalidateKVIndex(context.Background(), KVIndexInvalidateRequest{FilePath: "a.go", RepoID: "repo-1"})
+		require.NoError(t, err)
+		assert.Empty(t, inv.Status)
+		assert.Equal(t, int32(0), calls.Load())
+	})
+
+	t.Run("403 and 404 do not trip shared circuit breaker and live calls serialize", func(t *testing.T) {
+		var allowLive atomic.Bool
+		var statsCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/admin/api/cache/kv-index/stats":
+				if !allowLive.Load() {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(KVIndexStatsResponse{
+					Enabled:            true,
+					Mode:               "path_a_plus",
+					KVIndexHitsPathA:   7,
+					KVIndexTokensSaved: 420,
+				})
+			case "/admin/api/cache/kv-index/invalidate":
+				if !allowLive.Load() {
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(KVIndexInvalidateResponse{
+					Status:           "ok",
+					Invalidated:      1,
+					EntriesRemaining: 9,
+				})
+			case "/admin/api/ngram/stats":
+				statsCalls.Add(1)
+				_, _ = w.Write([]byte(`{"totals":{"requests_served":1},"repos":[]}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		c := New(Config{Enabled: true, BaseURL: srv.URL, Timeout: time.Second, FailureThreshold: 1, Cooldown: 10 * time.Second})
+		stOff, err := c.GetKVIndexStats(context.Background(), "repo-1")
+		require.NoError(t, err)
+		assert.False(t, stOff.Enabled)
+
+		invOff, err := c.InvalidateKVIndex(context.Background(), KVIndexInvalidateRequest{Key: "ctx:ctx_123"})
+		require.NoError(t, err)
+		assert.Equal(t, "disabled", invOff.Status)
+
+		ngramStats, err := c.GetStats(context.Background(), "repo-1")
+		require.NoError(t, err)
+		assert.True(t, ngramStats.Connected)
+		assert.Equal(t, int32(1), statsCalls.Load())
+
+		allowLive.Store(true)
+		stOn, err := c.GetKVIndexStats(context.Background(), "repo-1")
+		require.NoError(t, err)
+		assert.True(t, stOn.Enabled)
+		assert.Equal(t, "path_a_plus", stOn.Mode)
+		assert.Equal(t, 7, stOn.KVIndexHitsPathA)
+		assert.Equal(t, 420, stOn.KVIndexTokensSaved)
+
+		invOn, err := c.InvalidateKVIndex(context.Background(), KVIndexInvalidateRequest{Key: "ctx:ctx_123"})
+		require.NoError(t, err)
+		assert.Equal(t, "ok", invOn.Status)
+		assert.Equal(t, 1, invOn.Invalidated)
+		assert.Equal(t, 9, invOn.EntriesRemaining)
+	})
+}

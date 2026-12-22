@@ -105,6 +105,48 @@ type CompactionRollbackResponse struct {
 	SpoolCleared bool   `json:"spool_cleared"`
 }
 
+// KVIndexStatsResponse mirrors GET /admin/api/cache/kv-index/stats from Dragonfly Engine.
+type KVIndexStatsResponse struct {
+	Enabled               bool           `json:"enabled"`
+	Mode                  string         `json:"mode,omitempty"`
+	ActiveTailTurns       int            `json:"active_tail_turns"`
+	SpecPrefillPathAPlus  bool           `json:"specprefill_path_a_plus"`
+	ServerToolLoop        bool           `json:"server_tool_loop"`
+	InlineExpand          bool           `json:"inline_expand"`
+	DetachedSSDFraction   float64        `json:"detached_ssd_fraction"`
+	EntriesCount          int            `json:"entries_count"`
+	MetaBytes             int64          `json:"meta_bytes"`
+	MaxEntries            int            `json:"max_entries"`
+	MaxMetaBytes          int64          `json:"max_meta_bytes"`
+	DetachedSSDBytes      int64          `json:"detached_ssd_bytes"`
+	KVIndexHitsPathA      int            `json:"kv_index_hits_path_a"`
+	KVIndexHitsPathAPlus  int            `json:"kv_index_hits_path_a_plus"`
+	KVIndexHitsPathB      int            `json:"kv_index_hits_path_b"`
+	KVIndexMisses         int            `json:"kv_index_misses"`
+	KVIndexFallbacksPathA map[string]int `json:"kv_index_fallbacks_to_path_a,omitempty"`
+	KVIndexStaleInvals    int            `json:"kv_index_stale_invalidations"`
+	KVIndexCyclesBlocked  int            `json:"kv_index_cycles_blocked"`
+	KVIndexTokensSaved    int            `json:"kv_index_tokens_saved"`
+	AvgHydrationLatencyMs float64        `json:"avg_hydration_latency_ms"`
+	Error                 string         `json:"error,omitempty"`
+}
+
+// KVIndexInvalidateRequest is sent to POST /admin/api/cache/kv-index/invalidate.
+type KVIndexInvalidateRequest struct {
+	Key       string `json:"key,omitempty"`
+	FilePath  string `json:"file_path,omitempty"`
+	SessionID string `json:"session_id,omitempty"`
+	RepoID    string `json:"repo_id,omitempty"`
+	All       bool   `json:"all,omitempty"`
+}
+
+// KVIndexInvalidateResponse is returned by POST /admin/api/cache/kv-index/invalidate.
+type KVIndexInvalidateResponse struct {
+	Status           string `json:"status"`
+	Invalidated      int    `json:"invalidated"`
+	EntriesRemaining int    `json:"entries_remaining"`
+}
+
 // PrewarmResponse is returned by POST /admin/api/ngram/prewarm.
 type PrewarmResponse struct {
 	Status          string `json:"status"`
@@ -458,6 +500,49 @@ func (c *Client) RollbackCompaction(ctx context.Context, repoID string, clearSpo
 	disabled, _ := c.doCompactionRequest(ctx, http.MethodPost, "/admin/api/draft/compaction/rollback", payload, &out)
 	if disabled {
 		return CompactionRollbackResponse{Status: "disabled"}, nil
+	}
+	return out, nil
+}
+
+// GetKVIndexStats fetches KV HashMap index telemetry from GET /admin/api/cache/kv-index/stats.
+// HTTP 403/404 returns Enabled=false without tripping the shared circuit breaker.
+func (c *Client) GetKVIndexStats(ctx context.Context, repoID string) (KVIndexStatsResponse, error) {
+	if !c.Enabled() {
+		return KVIndexStatsResponse{Enabled: false}, nil
+	}
+	if c.circuitOpen(time.Now()) {
+		return KVIndexStatsResponse{Enabled: false, Error: "dragonfly engine circuit open"}, nil
+	}
+	path := "/admin/api/cache/kv-index/stats"
+	if repoID != "" {
+		q := url.Values{}
+		q.Set("repo_id", repoID)
+		path += "?" + q.Encode()
+	}
+	var out KVIndexStatsResponse
+	disabled, errMsg := c.doCompactionRequest(ctx, http.MethodGet, path, nil, &out)
+	if disabled {
+		return KVIndexStatsResponse{Enabled: false}, nil
+	}
+	if errMsg != "" && out.Error == "" {
+		out.Error = errMsg
+	}
+	return out, nil
+}
+
+// InvalidateKVIndex invalidates cached KV HashMap index entries via POST /admin/api/cache/kv-index/invalidate.
+// HTTP 403/404 returns Status="disabled" without tripping the shared circuit breaker.
+func (c *Client) InvalidateKVIndex(ctx context.Context, req KVIndexInvalidateRequest) (KVIndexInvalidateResponse, error) {
+	if !c.Enabled() || c.circuitOpen(time.Now()) {
+		return KVIndexInvalidateResponse{}, nil
+	}
+	var out KVIndexInvalidateResponse
+	disabled, errMsg := c.doCompactionRequest(ctx, http.MethodPost, "/admin/api/cache/kv-index/invalidate", req, &out)
+	if disabled {
+		return KVIndexInvalidateResponse{Status: "disabled"}, nil
+	}
+	if errMsg != "" {
+		return KVIndexInvalidateResponse{}, errors.New(errMsg)
 	}
 	return out, nil
 }

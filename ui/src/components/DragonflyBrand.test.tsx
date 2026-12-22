@@ -61,4 +61,34 @@ describe('DragonflyBrand', () => {
     expect(container.textContent).toContain('Operator dashboard')
     expect(container.querySelector('.MuiChip-root')).toBeNull()
   })
+
+  it('dims DragonflyLogo when disconnected and lights it up when engine is connected', () => {
+    act(() => {
+      root.render(
+        <ThemeProvider theme={dashboardTheme}>
+          <DragonflyLogo size={34} connected={false} />
+        </ThemeProvider>,
+      )
+    })
+    const offWrap = container.querySelector('[data-engine-connected="false"]')
+    expect(offWrap).not.toBeNull()
+    expect(offWrap?.getAttribute('title')).toBe('Dragonfly Engine not connected')
+    expect(container.querySelector('[data-testid="dragonfly-engine-connected-dot"]')).toBeNull()
+
+    act(() => {
+      root.render(
+        <ThemeProvider theme={dashboardTheme}>
+          <DragonflySidebarHeader
+            instanceName="MBP"
+            engineConnected
+            engineStatusTitle="Dragonfly Engine connected · dynamic"
+          />
+        </ThemeProvider>,
+      )
+    })
+    const onWrap = container.querySelector('[data-engine-connected="true"]')
+    expect(onWrap).not.toBeNull()
+    expect(onWrap?.getAttribute('title')).toBe('Dragonfly Engine connected · dynamic')
+    expect(container.querySelector('[data-testid="dragonfly-engine-connected-dot"]')).not.toBeNull()
+  })
 })

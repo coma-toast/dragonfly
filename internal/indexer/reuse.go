@@ -206,6 +206,7 @@ func reuseFile(filePath, projectPath string, src *ReuseSource) (int, bool, bool)
 	copiedAll := copyReuseVectors(vectors, newIDs, filePath, projectPath)
 	db.InvalidateSummariesForFile(filePath, projectPath)
 	notifyIndexCommitted(projectPath)
+	NotifyFileCommitted(filePath, projectPath, false)
 	return copied, !copiedAll || !vectorsCover(symbols, vectors), true
 }
 

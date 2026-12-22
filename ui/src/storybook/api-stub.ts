@@ -143,4 +143,10 @@ export const api = {
     tier2_enabled: false,
     active_overlays: 0,
   }),
+  engineKVIndexStats: async () => ({
+    enabled: false,
+    connected: false,
+    kv_hashmap_index: false,
+  }),
+  engineKVIndexInvalidate: noop,
 }

@@ -1006,3 +1006,421 @@ func TestCompactionBundleHooksEndToEnd(t *testing.T) {
 	require.Equal(t, http.StatusOK, recPiOffline.Code)
 	assert.Contains(t, recPiOffline.Body.String(), `"connected":false`)
 }
+
+func TestKVIndexResolveAndProxyEndpoints(t *testing.T) {
+	h := setupFlagsAPI(t)
+
+	const openAIKey = "sk-live-1234567890abcdefghijklmnop"
+	var engineCalls atomic.Int32
+	var engineOffline atomic.Bool
+	var mu sync.Mutex
+	var capturedStatsRepos []string
+	var capturedInvalidations []engineclient.KVIndexInvalidateRequest
+
+	mockEngine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if engineOffline.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/admin/api/cache/kv-index/stats":
+			engineCalls.Add(1)
+			mu.Lock()
+			capturedStatsRepos = append(capturedStatsRepos, r.URL.Query().Get("repo_id"))
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(engineclient.KVIndexStatsResponse{
+				Enabled:               true,
+				Mode:                  "path_a_plus",
+				ActiveTailTurns:       4,
+				SpecPrefillPathAPlus:  true,
+				ServerToolLoop:        true,
+				InlineExpand:          false,
+				DetachedSSDFraction:   0.2,
+				EntriesCount:          12,
+				MetaBytes:             2048,
+				MaxEntries:            1000,
+				MaxMetaBytes:          65536,
+				DetachedSSDBytes:      4096,
+				KVIndexHitsPathA:      5,
+				KVIndexHitsPathAPlus:  3,
+				KVIndexHitsPathB:      1,
+				KVIndexMisses:         2,
+				KVIndexFallbacksPathA: map[string]int{"expired": 1},
+				KVIndexStaleInvals:    4,
+				KVIndexCyclesBlocked:  1,
+				KVIndexTokensSaved:    900,
+				AvgHydrationLatencyMs: 1.75,
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/admin/api/cache/kv-index/invalidate":
+			engineCalls.Add(1)
+			var req engineclient.KVIndexInvalidateRequest
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+			mu.Lock()
+			capturedInvalidations = append(capturedInvalidations, req)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(engineclient.KVIndexInvalidateResponse{
+				Status:           "ok",
+				Invalidated:      2,
+				EntriesRemaining: 10,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockEngine.Close()
+
+	require.NoError(t, db.SetSetting("dragonfly_engine_url", mockEngine.URL))
+
+	// 1. Standalone / flags off: proxies return disabled/standalone with zero HTTP calls.
+	reqStatsOff := httptest.NewRequest(http.MethodGet, "/api/engine/kv-index/stats", nil)
+	reqStatsOff.Host = "127.0.0.1:7830"
+	recStatsOff := httptest.NewRecorder()
+	h.ServeHTTP(recStatsOff, reqStatsOff)
+	require.Equal(t, http.StatusOK, recStatsOff.Code)
+	assert.Contains(t, recStatsOff.Body.String(), `"enabled":false`)
+	assert.Contains(t, recStatsOff.Body.String(), `"connected":false`)
+
+	reqInvOff := httptest.NewRequest(http.MethodPost, "/api/engine/kv-index/invalidate", strings.NewReader(`{"all":true}`))
+	reqInvOff.Host = "127.0.0.1:7830"
+	recInvOff := httptest.NewRecorder()
+	h.ServeHTTP(recInvOff, reqInvOff)
+	require.Equal(t, http.StatusOK, recInvOff.Code)
+	assert.Contains(t, recInvOff.Body.String(), `"status":"standalone"`)
+	assert.Equal(t, int32(0), engineCalls.Load())
+
+	// 2. Enable Engine + KVHashMapIndex flag and verify stats + invalidate proxies.
+	require.NoError(t, db.SetSetting(flags.KeyDragonflyEngine, "true"))
+	require.NoError(t, db.SetSetting(flags.KeyKVHashMapIndex, "true"))
+	flags.Reload()
+
+	reqStats := httptest.NewRequest(http.MethodGet, "/api/engine/kv-index/stats?repo_id=demo", nil)
+	reqStats.Host = "127.0.0.1:7830"
+	recStats := httptest.NewRecorder()
+	h.ServeHTTP(recStats, reqStats)
+	require.Equal(t, http.StatusOK, recStats.Code)
+	var statsBody map[string]any
+	require.NoError(t, json.Unmarshal(recStats.Body.Bytes(), &statsBody))
+	assert.Equal(t, true, statsBody["enabled"])
+	assert.Equal(t, true, statsBody["connected"])
+	assert.Equal(t, "path_a_plus", statsBody["mode"])
+	assert.Equal(t, float64(5), statsBody["kv_index_hits_path_a"])
+	assert.Equal(t, float64(3), statsBody["kv_index_hits_path_a_plus"])
+	assert.Equal(t, float64(900), statsBody["kv_index_tokens_saved"])
+	mu.Lock()
+	assert.Equal(t, []string{"demo"}, capturedStatsRepos)
+	mu.Unlock()
+
+	reqInv := httptest.NewRequest(http.MethodPost, "/api/engine/kv-index/invalidate", strings.NewReader(`{"file_path":"svc/auth.go","repo_id":"demo"}`))
+	reqInv.Host = "127.0.0.1:7830"
+	recInv := httptest.NewRecorder()
+	h.ServeHTTP(recInv, reqInv)
+	require.Equal(t, http.StatusOK, recInv.Code)
+	var invBody map[string]any
+	require.NoError(t, json.Unmarshal(recInv.Body.Bytes(), &invBody))
+	assert.Equal(t, "ok", invBody["status"])
+	assert.Equal(t, true, invBody["connected"])
+	assert.Equal(t, float64(2), invBody["invalidated"])
+	mu.Lock()
+	require.Len(t, capturedInvalidations, 1)
+	assert.Equal(t, "svc/auth.go", capturedInvalidations[0].FilePath)
+	assert.Equal(t, "demo", capturedInvalidations[0].RepoID)
+	mu.Unlock()
+
+	// 3. POST /api/engine/kv-index/resolve validation, ctx:* with redaction + SHA-256, and ExpiredRef tombstone + kv_repair event.
+	reqInvalid := httptest.NewRequest(http.MethodPost, "/api/engine/kv-index/resolve", strings.NewReader(`{"key":"bad-key"}`))
+	reqInvalid.Host = "127.0.0.1:7830"
+	recInvalid := httptest.NewRecorder()
+	h.ServeHTTP(recInvalid, reqInvalid)
+	assert.Equal(t, http.StatusBadRequest, recInvalid.Code)
+
+	projDir, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+
+	storedNote, err := contextnotes.Store("sess-resolve", "secret="+openAIKey+"\nline two", "resolve-note", projDir, nil, "", nil, nil)
+	require.NoError(t, err)
+
+	reqCtx := httptest.NewRequest(http.MethodPost, "/api/engine/kv-index/resolve", strings.NewReader(fmt.Sprintf(
+		`{"key":"ctx:%s","session_id":"sess-resolve","project_path":%s,"mode":"full","repair_reason":"cache_miss"}`,
+		storedNote.Ref, mustJSON(t, projDir),
+	)))
+	reqCtx.Host = "127.0.0.1:7830"
+	recCtx := httptest.NewRecorder()
+	h.ServeHTTP(recCtx, reqCtx)
+	require.Equal(t, http.StatusOK, recCtx.Code)
+
+	var ctxBody map[string]any
+	require.NoError(t, json.Unmarshal(recCtx.Body.Bytes(), &ctxBody))
+	assert.Equal(t, "ok", ctxBody["status"])
+	assert.Equal(t, true, ctxBody["found"])
+	assert.Equal(t, false, ctxBody["expired"])
+	assert.Equal(t, "resolve-note", ctxBody["label"])
+	assert.Equal(t, true, ctxBody["redacted"])
+	ctxContent, _ := ctxBody["content"].(string)
+	assert.NotContains(t, ctxContent, openAIKey)
+	assert.Contains(t, ctxContent, "[REDACTED:api_key]")
+	ctxSum := sha256.Sum256([]byte(ctxContent))
+	assert.Equal(t, hex.EncodeToString(ctxSum[:]), ctxBody["content_sha256"])
+
+	kvStats := contextnotes.KvRepairDashboardStatsFor(projDir, 30)
+	assert.GreaterOrEqual(t, kvStats.CacheMissSignals30d, 1)
+	assert.GreaterOrEqual(t, kvStats.RepairsTotal30d, 1)
+
+	// Expired offload note returns ExpiredRef tombstone and logs outcome='expired'.
+	require.NoError(t, db.SetSetting("context_offload_max_tokens_global", "300"))
+	expText := strings.Repeat("word ", 120)
+	expNote, err := contextnotes.StoreOffload("sess-exp", projDir, expText, "get_file_context", map[string]any{"file": "svc/auth.go"}, "svc/auth.go")
+	require.NoError(t, err)
+	_, err = contextnotes.StoreOffload("sess-exp", projDir, expText, "get_file_context", nil, "svc/b.go")
+	require.NoError(t, err)
+	_, err = contextnotes.StoreOffload("sess-exp", projDir, expText, "get_file_context", nil, "svc/c.go")
+	require.NoError(t, err)
+
+	reqExp := httptest.NewRequest(http.MethodPost, "/api/engine/kv-index/resolve", strings.NewReader(fmt.Sprintf(
+		`{"key":"ctx:%s","session_id":"sess-exp","project_path":%s,"repair_reason":"cache_miss"}`,
+		expNote.Ref, mustJSON(t, projDir),
+	)))
+	reqExp.Host = "127.0.0.1:7830"
+	recExp := httptest.NewRecorder()
+	h.ServeHTTP(recExp, reqExp)
+	require.Equal(t, http.StatusOK, recExp.Code)
+	var expBody map[string]any
+	require.NoError(t, json.Unmarshal(recExp.Body.Bytes(), &expBody))
+	assert.Equal(t, "expired", expBody["status"])
+	assert.Equal(t, false, expBody["found"])
+	assert.Equal(t, true, expBody["expired"])
+	assert.Equal(t, expNote.Ref, expBody["expired_ref"])
+
+	var outcome string
+	require.NoError(t, db.ContextDB.QueryRow(`SELECT outcome FROM kv_repair_events WHERE ref = ? ORDER BY id DESC LIMIT 1`, expNote.Ref).Scan(&outcome))
+	assert.Equal(t, "expired", outcome)
+
+	// 4. sym:<proj>:<fqn> resolves full and line-narrowed source with redaction + SHA-256, and rejects secret/ignored paths.
+	require.NoError(t, os.WriteFile(filepath.Join(projDir, ".gitignore"), []byte("ignored.go\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(projDir, ".env"), []byte("API_SECRET=hunter2\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(projDir, "ignored.go"), []byte("package main\nfunc IgnoredSecret() {}\n"), 0o644))
+	require.NoError(t, os.MkdirAll(filepath.Join(projDir, "svc"), 0o755))
+	authPath := filepath.Join(projDir, "svc", "auth.go")
+	require.NoError(t, os.WriteFile(authPath, []byte("package svc\n\nfunc VerifyToken() string {\n\tkey := \""+openAIKey+"\"\n\treturn key\n}\n"), 0o644))
+	_, _, _, err = indexer.IndexFile(authPath, projDir)
+	require.NoError(t, err)
+
+	// Seed secret and ignored rows into symbols directly to verify resolve rejects them.
+	_, err = db.IndexDB.Exec(
+		`INSERT INTO symbols (project_path, file, name, kind, fqn, start_line, end_line) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		projDir, ".env", "EnvSecret", "variable", ".env.EnvSecret", 1, 1,
+	)
+	require.NoError(t, err)
+	_, err = db.IndexDB.Exec(
+		`INSERT INTO symbols (project_path, file, name, kind, fqn, start_line, end_line) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		projDir, "ignored.go", "IgnoredSecret", "function", "ignored.go.IgnoredSecret", 2, 2,
+	)
+	require.NoError(t, err)
+
+	repoSlug := safeRepoSlug(projDir)
+	reqSymFull := httptest.NewRequest(http.MethodPost, "/api/engine/kv-index/resolve", strings.NewReader(fmt.Sprintf(
+		`{"key":"sym:%s:auth.go.VerifyToken","mode":"full"}`, repoSlug,
+	)))
+	reqSymFull.Host = "127.0.0.1:7830"
+	recSymFull := httptest.NewRecorder()
+	h.ServeHTTP(recSymFull, reqSymFull)
+	require.Equal(t, http.StatusOK, recSymFull.Code)
+	var symFull map[string]any
+	require.NoError(t, json.Unmarshal(recSymFull.Body.Bytes(), &symFull))
+	assert.Equal(t, "ok", symFull["status"])
+	assert.Equal(t, true, symFull["found"])
+	assert.Equal(t, "svc/auth.go", symFull["file_path"])
+	assert.Equal(t, "auth.go.VerifyToken", symFull["label"])
+	assert.Equal(t, true, symFull["redacted"])
+	symContent, _ := symFull["content"].(string)
+	assert.Contains(t, symContent, "VerifyToken")
+	assert.NotContains(t, symContent, openAIKey)
+	assert.Contains(t, symContent, "[REDACTED:api_key]")
+	symSum := sha256.Sum256([]byte(symContent))
+	assert.Equal(t, hex.EncodeToString(symSum[:]), symFull["content_sha256"])
+
+	reqSymLines := httptest.NewRequest(http.MethodPost, "/api/engine/kv-index/resolve", strings.NewReader(fmt.Sprintf(
+		`{"key":"sym:%s:auth.go.VerifyToken","project_path":%s,"mode":"lines","start_line":5,"end_line":5}`,
+		repoSlug, mustJSON(t, projDir),
+	)))
+	reqSymLines.Host = "127.0.0.1:7830"
+	recSymLines := httptest.NewRecorder()
+	h.ServeHTTP(recSymLines, reqSymLines)
+	require.Equal(t, http.StatusOK, recSymLines.Code)
+	var symLines map[string]any
+	require.NoError(t, json.Unmarshal(recSymLines.Body.Bytes(), &symLines))
+	assert.Equal(t, true, symLines["found"])
+	assert.Equal(t, float64(5), symLines["start_line"])
+	assert.Equal(t, float64(5), symLines["end_line"])
+	assert.Equal(t, "\treturn key", symLines["content"])
+
+	for _, blockedFQN := range []string{".env.EnvSecret", "ignored.go.IgnoredSecret"} {
+		reqBlocked := httptest.NewRequest(http.MethodPost, "/api/engine/kv-index/resolve", strings.NewReader(fmt.Sprintf(
+			`{"key":"sym:%s:%s","project_path":%s}`, repoSlug, blockedFQN, mustJSON(t, projDir),
+		)))
+		reqBlocked.Host = "127.0.0.1:7830"
+		recBlocked := httptest.NewRecorder()
+		h.ServeHTTP(recBlocked, reqBlocked)
+		require.Equal(t, http.StatusOK, recBlocked.Code)
+		assert.Contains(t, recBlocked.Body.String(), `"found":false`)
+		assert.NotContains(t, recBlocked.Body.String(), "hunter2")
+	}
+
+	// 5. Offline Engine fails open on proxies.
+	engineOffline.Store(true)
+	reqStatsDown := httptest.NewRequest(http.MethodGet, "/api/engine/kv-index/stats", nil)
+	reqStatsDown.Host = "127.0.0.1:7830"
+	recStatsDown := httptest.NewRecorder()
+	h.ServeHTTP(recStatsDown, reqStatsDown)
+	require.Equal(t, http.StatusOK, recStatsDown.Code)
+	assert.Contains(t, recStatsDown.Body.String(), `"connected":false`)
+
+	reqInvDown := httptest.NewRequest(http.MethodPost, "/api/engine/kv-index/invalidate", strings.NewReader(`{"all":true}`))
+	reqInvDown.Host = "127.0.0.1:7830"
+	recInvDown := httptest.NewRecorder()
+	h.ServeHTTP(recInvDown, reqInvDown)
+	require.Equal(t, http.StatusOK, recInvDown.Code)
+	assert.Contains(t, recInvDown.Body.String(), `"connected":false`)
+}
+
+func TestKVIndexInvalidationHooks(t *testing.T) {
+	_ = setupFlagsAPI(t)
+	t.Cleanup(watcher.StopAll)
+	restoreDebounce := setKVIndexDebounceForTest(20 * time.Millisecond)
+	defer restoreDebounce()
+	RegisterKVIndexHooks()
+
+	var engineCalls atomic.Int32
+	var engineOffline atomic.Bool
+	var mu sync.Mutex
+	var captured []engineclient.KVIndexInvalidateRequest
+
+	mockEngine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if engineOffline.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if r.Method == http.MethodPost && r.URL.Path == "/admin/api/cache/kv-index/invalidate" {
+			engineCalls.Add(1)
+			var req engineclient.KVIndexInvalidateRequest
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+			mu.Lock()
+			captured = append(captured, req)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(engineclient.KVIndexInvalidateResponse{
+				Status:           "ok",
+				Invalidated:      1,
+				EntriesRemaining: 5,
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer mockEngine.Close()
+
+	require.NoError(t, db.SetSetting("dragonfly_engine_url", mockEngine.URL))
+	require.NoError(t, db.SetSetting(flags.KeyDragonflyEngine, "true"))
+	flags.Reload()
+
+	projDir, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(filepath.Join(projDir, "svc"), 0o755))
+	authPath := filepath.Join(projDir, "svc", "auth.go")
+	require.NoError(t, os.WriteFile(authPath, []byte("package svc\nfunc A() {}\n"), 0o644))
+
+	// 1. Flag off -> zero HTTP calls across file index/delete and ctx_* edit/flush/evict.
+	_, _, _, err = indexer.IndexFile(authPath, projDir)
+	require.NoError(t, err)
+	nOff, err := contextnotes.Store("sess-off", "line1\nline2\nline3", "off", projDir, nil, "", nil, nil)
+	require.NoError(t, err)
+	_, err = contextnotes.Edit(contextnotes.EditInput{Action: contextnotes.EditDelete, Ref: nOff.Ref, StartLine: 2, EndLine: 2}, nil)
+	require.NoError(t, err)
+	_, err = contextnotes.Flush("sess-off", []string{nOff.Ref}, projDir, false)
+	require.NoError(t, err)
+
+	time.Sleep(60 * time.Millisecond)
+	assert.Equal(t, int32(0), engineCalls.Load(), "zero HTTP calls expected while kv_hashmap_index is off")
+
+	// 2. Flag on -> file change/delete and ctx_* edit/flush/evict emit invalidate calls.
+	require.NoError(t, db.SetSetting(flags.KeyKVHashMapIndex, "true"))
+	flags.Reload()
+
+	// 2a. File change via indexer.IndexFile (and deletion via indexer.PurgeFile).
+	require.NoError(t, os.WriteFile(authPath, []byte("package svc\nfunc B() {}\n"), 0o644))
+	_, _, _, err = indexer.IndexFile(authPath, projDir)
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, c := range captured {
+			if c.FilePath == "svc/auth.go" {
+				return true
+			}
+		}
+		return false
+	}, 2*time.Second, 15*time.Millisecond)
+
+	mu.Lock()
+	captured = nil
+	mu.Unlock()
+
+	require.NoError(t, os.Remove(authPath))
+	require.NoError(t, indexer.PurgeFile(authPath, projDir))
+
+	// 2b. ctx_* edit, flush, and LRU eviction.
+	editNote, err := contextnotes.Store("sess-edit", "line1\nline2\nline3", "edit", projDir, nil, "", nil, nil)
+	require.NoError(t, err)
+	_, err = contextnotes.Edit(contextnotes.EditInput{Action: contextnotes.EditDelete, Ref: editNote.Ref, StartLine: 2, EndLine: 2}, nil)
+	require.NoError(t, err)
+
+	flushNote, err := contextnotes.Store("sess-flush", "flush me", "flush", projDir, nil, "", nil, nil)
+	require.NoError(t, err)
+	_, err = contextnotes.Flush("sess-flush", []string{flushNote.Ref}, projDir, false)
+	require.NoError(t, err)
+
+	require.NoError(t, db.SetSetting("context_max_notes_session", "1"))
+	require.NoError(t, db.SetSetting("context_limit_policy", "lru_session"))
+	evictFirst, err := contextnotes.Store("sess-evict", "first note", "evict-1", projDir, nil, "", nil, nil)
+	require.NoError(t, err)
+	_, err = contextnotes.Store("sess-evict", "second note", "evict-2", projDir, nil, "", nil, nil)
+	require.NoError(t, err)
+
+	wantKeys := map[string]bool{
+		"ctx:" + editNote.Ref:   true,
+		"ctx:" + flushNote.Ref:  true,
+		"ctx:" + evictFirst.Ref: true,
+	}
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		sawFile := false
+		seenKeys := map[string]bool{}
+		for _, c := range captured {
+			if c.FilePath == "svc/auth.go" {
+				sawFile = true
+			}
+			if c.Key != "" {
+				seenKeys[c.Key] = true
+			}
+		}
+		if !sawFile {
+			return false
+		}
+		for k := range wantKeys {
+			if !seenKeys[k] {
+				return false
+			}
+		}
+		return true
+	}, 2*time.Second, 15*time.Millisecond)
+
+	// 3. Offline Engine fails open without blocking or erroring mutations.
+	engineOffline.Store(true)
+	offEdit, err := contextnotes.Store("sess-offline", "a\nb\nc", "offline", projDir, nil, "", nil, nil)
+	require.NoError(t, err)
+	_, err = contextnotes.Edit(contextnotes.EditInput{Action: contextnotes.EditDelete, Ref: offEdit.Ref, StartLine: 2, EndLine: 2}, nil)
+	require.NoError(t, err)
+	time.Sleep(60 * time.Millisecond)
+}

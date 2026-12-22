@@ -41,6 +41,7 @@ func PurgeExcluded(projectPath string) int {
 		})
 		db.DeleteIndexedFile(file, projectPath)
 		removed++
+		indexer.NotifyFileCommitted(file, projectPath, true)
 		if PostIndexHook != nil {
 			go PostIndexHook(file, projectPath, true)
 		}

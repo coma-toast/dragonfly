@@ -125,6 +125,7 @@ func TestDemo(t *testing.T) {
 	// 2. Auto-conventions indexing commit hook respects KeyAutoNgramConventions and stays read-only.
 	restoreDebounce := setConventionsDebounceForTest(20 * time.Millisecond)
 	defer restoreDebounce()
+	t.Cleanup(resetEnginePrewarmForTest)
 	RegisterConventionsHook()
 
 	require.NoError(t, flags.Set(flags.KeyAutoNgramConventions, false))

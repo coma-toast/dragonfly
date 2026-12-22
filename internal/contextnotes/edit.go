@@ -145,6 +145,7 @@ func Edit(in EditInput, emb embedder.Interface) (*EditResult, error) {
 	}
 	res.Changed = true
 	res.Revision = current + 1
+	emitMutation(ref, note.SessionID, note.ProjectPath, "edit")
 	if res.TokensReclaimed > 0 && !IsKvRepairNote(note) {
 		var spans []CompactionSpan
 		if pruned := strings.TrimSpace(prunedRegionForEdit(action, note.Content, in)); pruned != "" {

@@ -1762,6 +1762,51 @@ export interface CompactionStatsResponse {
   error?: string
 }
 
+export interface EngineKVIndexStats {
+  enabled: boolean
+  connected: boolean
+  kv_hashmap_index: boolean
+  mode?: string
+  active_tail_turns?: number
+  specprefill_path_a_plus?: boolean
+  server_tool_loop?: boolean
+  inline_expand?: boolean
+  detached_ssd_fraction?: number
+  entries_count?: number
+  meta_bytes?: number
+  max_entries?: number
+  max_meta_bytes?: number
+  detached_ssd_bytes?: number
+  kv_index_hits_path_a?: number
+  kv_index_hits_path_a_plus?: number
+  kv_index_hits_path_b?: number
+  kv_index_misses?: number
+  kv_index_fallbacks_to_path_a?: Record<string, number>
+  kv_index_stale_invalidations?: number
+  kv_index_cycles_blocked?: number
+  kv_index_tokens_saved?: number
+  avg_hydration_latency_ms?: number
+  error?: string
+}
+
+export interface EngineKVIndexInvalidateRequest {
+  key?: string
+  file_path?: string
+  session_id?: string
+  repo_id?: string
+  project_path?: string
+  all?: boolean
+}
+
+export interface EngineKVIndexInvalidateResponse {
+  enabled: boolean
+  connected: boolean
+  status: string
+  invalidated: number
+  entries_remaining: number
+  error?: string
+}
+
 export interface EngineResetResponse {
   enabled: boolean
   connected: boolean
