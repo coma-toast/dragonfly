@@ -304,7 +304,7 @@ func emitMutation(ref, sessionID, projectPath, op string) {
 	hooks := append([]func(string, string, string, string){}, mutationHooks...)
 	mutationHooksMu.RUnlock()
 	for _, fn := range hooks {
-		go fn(ref, sessionID, projectPath, op)
+		fn(ref, sessionID, projectPath, op)
 	}
 }
 

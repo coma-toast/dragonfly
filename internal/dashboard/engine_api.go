@@ -547,9 +547,20 @@ func handleEngineAutofill(w http.ResponseWriter, r *http.Request) {
 var (
 	prewarmHookOnce       sync.Once
 	prewarmMu             sync.Mutex
+	prewarmWG             sync.WaitGroup
 	prewarmTimers         = map[string]*time.Timer{}
 	enginePrewarmDebounce = 2 * time.Second
 )
+
+func resetEnginePrewarmForTest() {
+	prewarmMu.Lock()
+	for projectPath, t := range prewarmTimers {
+		t.Stop()
+		delete(prewarmTimers, projectPath)
+	}
+	prewarmMu.Unlock()
+	prewarmWG.Wait()
+}
 
 func setEnginePrewarmDebounceForTest(d time.Duration) func() {
 	prewarmMu.Lock()
@@ -560,6 +571,7 @@ func setEnginePrewarmDebounceForTest(d time.Duration) func() {
 		prewarmMu.Lock()
 		enginePrewarmDebounce = old
 		prewarmMu.Unlock()
+		resetEnginePrewarmForTest()
 	}
 }
 
@@ -604,12 +616,20 @@ func scheduleEnginePrewarm(projectPath string) {
 	if t, ok := prewarmTimers[projectPath]; ok {
 		t.Stop()
 	}
-	prewarmTimers[projectPath] = time.AfterFunc(delay, func() {
+	var timer *time.Timer
+	timer = time.AfterFunc(delay, func() {
 		prewarmMu.Lock()
+		if prewarmTimers[projectPath] != timer {
+			prewarmMu.Unlock()
+			return
+		}
 		delete(prewarmTimers, projectPath)
+		prewarmWG.Add(1)
 		prewarmMu.Unlock()
+		defer prewarmWG.Done()
 		pushEnginePrewarm(projectPath)
 	})
+	prewarmTimers[projectPath] = timer
 	prewarmMu.Unlock()
 }
 
