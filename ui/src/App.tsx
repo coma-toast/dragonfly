@@ -137,6 +137,8 @@ function DashboardInner() {
   const [docSourcesPage, setDocSourcesPage] = useState(1)
   const [loadErrors, setLoadErrors] = useState<string[]>([])
   const [abnormalDismissed, setAbnormalDismissed] = useState(false)
+  const [engineConnected, setEngineConnected] = useState(false)
+  const [engineStatusTitle, setEngineStatusTitle] = useState('Dragonfly Engine not connected')
 
   const pid = projectId || undefined
 
@@ -304,6 +306,35 @@ function DashboardInner() {
     return () => window.removeEventListener('popstate', onPopState)
   }, [])
 
+  useEffect(() => {
+    let cancelled = false
+    const checkEngine = () => {
+      api.engineStats().then(
+        (res) => {
+          if (cancelled) return
+          const isConnected = Boolean(res?.connected)
+          setEngineConnected(isConnected)
+          setEngineStatusTitle(
+            isConnected
+              ? `Dragonfly Engine connected${res?.mode ? ` · ${res.mode}` : ''}`
+              : 'Dragonfly Engine not connected',
+          )
+        },
+        () => {
+          if (cancelled) return
+          setEngineConnected(false)
+          setEngineStatusTitle('Dragonfly Engine not connected')
+        },
+      )
+    }
+    checkEngine()
+    const timer = window.setInterval(checkEngine, 15000)
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+    }
+  }, [])
+
   const handleTabChange = useCallback(
     (nextTab: TabId) => {
       setTab(nextTab)
@@ -369,7 +400,11 @@ function DashboardInner() {
 
   const drawer = (
     <Box sx={{ width: '100%', p: 2, boxSizing: 'border-box', height: '100%' }}>
-      <DragonflySidebarHeader instanceName={instanceName} />
+      <DragonflySidebarHeader
+        instanceName={instanceName}
+        engineConnected={engineConnected}
+        engineStatusTitle={engineStatusTitle}
+      />
       <List dense>
         {NAV.map((item) => (
           <ListItemButton key={item.id} selected={tab === item.id} onClick={() => handleTabChange(item.id)} aria-current={tab === item.id ? 'page' : undefined}>
