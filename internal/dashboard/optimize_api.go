@@ -21,9 +21,20 @@ import (
 var (
 	conventionsHookOnce sync.Once
 	conventionsMu       sync.Mutex
+	conventionsWG       sync.WaitGroup
 	conventionsDebounce = 5 * time.Second
 	conventionsTimers   = map[string]*time.Timer{}
 )
+
+func resetConventionsForTest() {
+	conventionsMu.Lock()
+	for k, t := range conventionsTimers {
+		t.Stop()
+		delete(conventionsTimers, k)
+	}
+	conventionsMu.Unlock()
+	conventionsWG.Wait()
+}
 
 func setConventionsDebounceForTest(d time.Duration) func() {
 	conventionsMu.Lock()
@@ -33,11 +44,8 @@ func setConventionsDebounceForTest(d time.Duration) func() {
 	return func() {
 		conventionsMu.Lock()
 		conventionsDebounce = prev
-		for k, t := range conventionsTimers {
-			t.Stop()
-			delete(conventionsTimers, k)
-		}
 		conventionsMu.Unlock()
+		resetConventionsForTest()
 	}
 }
 
@@ -62,12 +70,20 @@ func scheduleConventionsRefresh(projectPath string) {
 	if t, ok := conventionsTimers[projectPath]; ok {
 		t.Stop()
 	}
-	conventionsTimers[projectPath] = time.AfterFunc(delay, func() {
+	var timer *time.Timer
+	timer = time.AfterFunc(delay, func() {
 		conventionsMu.Lock()
+		if conventionsTimers[projectPath] != timer {
+			conventionsMu.Unlock()
+			return
+		}
 		delete(conventionsTimers, projectPath)
+		conventionsWG.Add(1)
 		conventionsMu.Unlock()
+		defer conventionsWG.Done()
 		refreshProjectConventionsReadOnly(projectPath)
 	})
+	conventionsTimers[projectPath] = timer
 	conventionsMu.Unlock()
 }
 

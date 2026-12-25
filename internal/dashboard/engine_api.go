@@ -684,9 +684,20 @@ var (
 	compactionDedupMap   = map[compactionDedupKey]*list.Element{}
 
 	compactionMu       sync.Mutex
+	compactionWG       sync.WaitGroup
 	compactionDebounce = 1500 * time.Millisecond
 	compactionPending  = map[string]*pendingCompactionBatch{}
 )
+
+func resetCompactionBundlesForTest() {
+	compactionMu.Lock()
+	for k, batch := range compactionPending {
+		batch.timer.Stop()
+		delete(compactionPending, k)
+	}
+	compactionMu.Unlock()
+	compactionWG.Wait()
+}
 
 func resetCompactionDedupForTest() {
 	compactionDedupMu.Lock()
@@ -703,11 +714,8 @@ func setCompactionDebounceForTest(d time.Duration) func() {
 	return func() {
 		compactionMu.Lock()
 		compactionDebounce = old
-		for k, batch := range compactionPending {
-			batch.timer.Stop()
-			delete(compactionPending, k)
-		}
 		compactionMu.Unlock()
+		resetCompactionBundlesForTest()
 	}
 }
 
@@ -870,7 +878,9 @@ func ScheduleCompactionBundle(projectPath, sessionID, trigger string, spans []Ra
 			return
 		}
 		delete(compactionPending, key)
+		compactionWG.Add(1)
 		compactionMu.Unlock()
+		defer compactionWG.Done()
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -1128,9 +1138,20 @@ func handleEngineCompactionRollback(w http.ResponseWriter, r *http.Request) {
 var (
 	kvIndexHookOnce sync.Once
 	kvIndexMu       sync.Mutex
+	kvIndexWG       sync.WaitGroup
 	kvIndexDebounce = 500 * time.Millisecond
 	kvIndexTimers   = map[string]*time.Timer{}
 )
+
+func resetKVIndexForTest() {
+	kvIndexMu.Lock()
+	for k, t := range kvIndexTimers {
+		t.Stop()
+		delete(kvIndexTimers, k)
+	}
+	kvIndexMu.Unlock()
+	kvIndexWG.Wait()
+}
 
 func setKVIndexDebounceForTest(d time.Duration) func() {
 	kvIndexMu.Lock()
@@ -1140,11 +1161,8 @@ func setKVIndexDebounceForTest(d time.Duration) func() {
 	return func() {
 		kvIndexMu.Lock()
 		kvIndexDebounce = old
-		for k, t := range kvIndexTimers {
-			t.Stop()
-			delete(kvIndexTimers, k)
-		}
 		kvIndexMu.Unlock()
+		resetKVIndexForTest()
 	}
 }
 
@@ -1166,10 +1184,17 @@ func scheduleKVIndexInvalidation(dedupKey string, req engineclient.KVIndexInvali
 	if t, ok := kvIndexTimers[dedupKey]; ok {
 		t.Stop()
 	}
-	kvIndexTimers[dedupKey] = time.AfterFunc(delay, func() {
+	var timer *time.Timer
+	timer = time.AfterFunc(delay, func() {
 		kvIndexMu.Lock()
+		if kvIndexTimers[dedupKey] != timer {
+			kvIndexMu.Unlock()
+			return
+		}
 		delete(kvIndexTimers, dedupKey)
+		kvIndexWG.Add(1)
 		kvIndexMu.Unlock()
+		defer kvIndexWG.Done()
 
 		if !flags.Enabled(flags.KeyKVHashMapIndex) {
 			return
@@ -1184,6 +1209,7 @@ func scheduleKVIndexInvalidation(dedupKey string, req engineclient.KVIndexInvali
 			logger.Debug("KV index invalidation failed open", "key", req.Key, "file_path", req.FilePath, "error", err)
 		}
 	})
+	kvIndexTimers[dedupKey] = timer
 	kvIndexMu.Unlock()
 }
 
