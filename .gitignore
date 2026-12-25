@@ -32,6 +32,12 @@ internal/version/VERSION
 
 # Local agent skill installs (see skills/ and .cursor/skills/ for repo-owned skills)
 .agents/
+!/.agents/
+/.agents/*
+!/.agents/skills/
+/.agents/skills/*
+!/.agents/skills/experiment-report/
+!/.agents/skills/experiment-report/**
 # Installer golden fixtures model a HOME that contains ~/.agents/skills
 !internal/installer/testdata/**/.agents/
 skills-lock.json
