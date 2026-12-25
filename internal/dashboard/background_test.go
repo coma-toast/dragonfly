@@ -13,4 +13,8 @@ import (
 func init() {
 	dbtest.WaitFor(projectsRefreshes.Wait)
 	dbtest.WaitFor(watcher.StopAll)
+	dbtest.WaitFor(resetEnginePrewarmForTest)
+	dbtest.WaitFor(resetCompactionBundlesForTest)
+	dbtest.WaitFor(resetKVIndexForTest)
+	dbtest.WaitFor(resetConventionsForTest)
 }
