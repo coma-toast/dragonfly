@@ -1444,3 +1444,95 @@ func TestKVIndexInvalidationHooks(t *testing.T) {
 	require.NoError(t, err)
 	time.Sleep(60 * time.Millisecond)
 }
+
+func TestCompactionForwardsRememberedPrewarmAndStatsModel(t *testing.T) {
+	_ = setupFlagsAPI(t)
+	t.Cleanup(func() {
+		resetCompactionBundlesForTest()
+		resetCompactionDedupForTest()
+	})
+
+	var mu sync.Mutex
+	var gotModels []string
+	var statsVocabs map[string]string
+
+	mockEngine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/admin/api/ngram/prewarm":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status":        "ok",
+				"entries_added": 1,
+				"total_entries": 1,
+			})
+		case "/admin/api/ngram/stats":
+			mu.Lock()
+			vocabs := statsVocabs
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"mode":          "connected",
+				"loaded_vocabs": vocabs,
+			})
+		case "/admin/api/draft/compaction":
+			var req engineclient.CompactionBundleRequest
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+			mu.Lock()
+			gotModels = append(gotModels, req.Model)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status":    "ok",
+				"repo_id":   req.RepoID,
+				"vocab_key": "vk_q4",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockEngine.Close()
+
+	require.NoError(t, db.SetSetting("dragonfly_engine_url", mockEngine.URL))
+	require.NoError(t, db.SetSetting(flags.KeyDragonflyEngine, "true"))
+	require.NoError(t, db.SetSetting(flags.KeyCompactionDraftPrewarm, "true"))
+	flags.Reload()
+
+	projDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(projDir, "main.go"), []byte("package main\nfunc runWork() int { return 1 }\n"), 0o644))
+
+	// Case 1: Prewarm supplies the model; subsequent compaction API and EmitCompactionBundle reuse it.
+	prewarmBody := `{"project_path":` + `"` + projDir + `"` + `,"repo_id":"repo-a","model":"Qwen4-35B-A3B-oQ4e-mtp"}`
+	req := httptest.NewRequest(http.MethodPost, "/api/engine/prewarm", strings.NewReader(prewarmBody))
+	rec := httptest.NewRecorder()
+	handleEnginePrewarm(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	compBody := `{"repo_id":"repo-a","session_id":"sess-a","spans":[{"text":"func alpha() { return 1 }","source_kind":"summary"}]}`
+	req = httptest.NewRequest(http.MethodPost, "/api/engine/compaction", strings.NewReader(compBody))
+	rec = httptest.NewRecorder()
+	handleEngineCompaction(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	err := EmitCompactionBundle(context.Background(), "", "sess-b", "turn", []RawCompactionSpan{
+		{Text: "func beta() { return 2 }", SourceKind: "summary"},
+	})
+	require.NoError(t, err)
+
+	// Case 2: Cold cache falls back to GetStats sole loaded_vocabs model.
+	resetCompactionBundlesForTest()
+	resetCompactionDedupForTest()
+	mu.Lock()
+	statsVocabs = map[string]string{"Qwen4-35B-A3B-oQ4e-mtp": "vk_q4"}
+	mu.Unlock()
+
+	err = EmitCompactionBundle(context.Background(), "", "sess-c", "turn", []RawCompactionSpan{
+		{Text: "func gamma() { return 3 }", SourceKind: "summary"},
+	})
+	require.NoError(t, err)
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, []string{
+		"Qwen4-35B-A3B-oQ4e-mtp",
+		"Qwen4-35B-A3B-oQ4e-mtp",
+		"Qwen4-35B-A3B-oQ4e-mtp",
+	}, gotModels)
+}

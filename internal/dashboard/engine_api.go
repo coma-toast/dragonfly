@@ -179,6 +179,7 @@ func handleEngineStats(w http.ResponseWriter, r *http.Request) {
 	}
 	client := engineclient.New(cfg)
 	stats, err := client.GetStats(r.Context(), explicitRepoID)
+	rememberEngineModel(explicitRepoID, engineclient.SoleLoadedModel(stats.LoadedVocabs))
 	resp := engineStatsAPIResponse{
 		Enabled:                true,
 		Connected:              stats.Connected,
@@ -285,9 +286,11 @@ func handleEnginePrewarm(w http.ResponseWriter, r *http.Request) {
 	client := engineclient.New(cfg)
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
+	prewarmModel := strings.TrimSpace(reqBody.Model)
+	rememberEngineModel(repoID, prewarmModel)
 	out, err := client.Prewarm(ctx, engineclient.PrewarmRequest{
 		RepoID: repoID,
-		Model:  strings.TrimSpace(reqBody.Model),
+		Model:  prewarmModel,
 		Texts:  texts,
 		Weight: 1,
 	})
@@ -695,11 +698,56 @@ var (
 	compactionDedupOrder = list.New()
 	compactionDedupMap   = map[compactionDedupKey]*list.Element{}
 
-	compactionMu       sync.Mutex
-	compactionWG       sync.WaitGroup
-	compactionDebounce = 1500 * time.Millisecond
-	compactionPending  = map[string]*pendingCompactionBatch{}
+	compactionMu         sync.Mutex
+	compactionWG         sync.WaitGroup
+	compactionDebounce   = 1500 * time.Millisecond
+	compactionPending    = map[string]*pendingCompactionBatch{}
+	compactionRepoModels = map[string]string{}
+	compactionLastModel  string
 )
+
+func rememberEngineModel(repoID, model string) {
+	trimmedModel := strings.TrimSpace(model)
+	if trimmedModel == "" {
+		return
+	}
+	trimmedRepo := strings.TrimSpace(repoID)
+	compactionMu.Lock()
+	if trimmedRepo != "" {
+		compactionRepoModels[trimmedRepo] = trimmedModel
+	}
+	compactionLastModel = trimmedModel
+	compactionMu.Unlock()
+}
+
+func resolveCompactionModel(ctx context.Context, client *engineclient.Client, repoID, explicitModel string) string {
+	if trimmed := strings.TrimSpace(explicitModel); trimmed != "" {
+		rememberEngineModel(repoID, trimmed)
+		return trimmed
+	}
+	trimmedRepo := strings.TrimSpace(repoID)
+	compactionMu.Lock()
+	cached := compactionRepoModels[trimmedRepo]
+	if cached == "" {
+		cached = compactionLastModel
+	}
+	compactionMu.Unlock()
+	if cached != "" {
+		return cached
+	}
+	if client == nil || !client.Enabled() {
+		return ""
+	}
+	sctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	st, err := client.GetStats(sctx, trimmedRepo)
+	if err != nil || !st.Connected {
+		return ""
+	}
+	model := engineclient.SoleLoadedModel(st.LoadedVocabs)
+	rememberEngineModel(trimmedRepo, model)
+	return model
+}
 
 func resetCompactionBundlesForTest() {
 	compactionMu.Lock()
@@ -707,6 +755,8 @@ func resetCompactionBundlesForTest() {
 		batch.timer.Stop()
 		delete(compactionPending, k)
 	}
+	compactionRepoModels = map[string]string{}
+	compactionLastModel = ""
 	compactionMu.Unlock()
 	compactionWG.Wait()
 }
@@ -849,6 +899,7 @@ func EmitCompactionBundle(ctx context.Context, projectPath, sessionID, trigger s
 	out, err := client.PostCompactionBundle(ctx, engineclient.CompactionBundleRequest{
 		RepoID:    repoID,
 		SessionID: sessionID,
+		Model:     resolveCompactionModel(ctx, client, repoID, ""),
 		Trigger:   trigger,
 		Spans:     sanitized,
 	})
@@ -1032,7 +1083,7 @@ func handleEngineCompaction(w http.ResponseWriter, r *http.Request) {
 		RepoID:    repoID,
 		SessionID: reqBody.SessionID,
 		VocabKey:  strings.TrimSpace(reqBody.VocabKey),
-		Model:     strings.TrimSpace(reqBody.Model),
+		Model:     resolveCompactionModel(r.Context(), client, repoID, reqBody.Model),
 		Trigger:   strings.TrimSpace(reqBody.Trigger),
 		Spans:     sanitized,
 	})

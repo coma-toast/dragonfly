@@ -425,3 +425,15 @@ func TestKVIndexClientAndCircuitBreaker(t *testing.T) {
 		assert.Equal(t, 9, invOn.EntriesRemaining)
 	})
 }
+
+func TestSoleLoadedModel(t *testing.T) {
+	assert.Equal(t, "", SoleLoadedModel(nil))
+	assert.Equal(t, "", SoleLoadedModel(map[string]string{}))
+	assert.Equal(t, "Qwen4-35B-A3B-oQ4e-mtp", SoleLoadedModel(map[string]string{
+		" Qwen4-35B-A3B-oQ4e-mtp ": "vk_1",
+	}))
+	assert.Equal(t, "", SoleLoadedModel(map[string]string{
+		"model-a": "vk_1",
+		"model-b": "vk_2",
+	}))
+}

@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/coma-toast/dragonfly/internal/engineclient"
 	"github.com/coma-toast/dragonfly/internal/flags"
 	"github.com/coma-toast/dragonfly/internal/indexer"
 	"github.com/coma-toast/dragonfly/internal/memory"
@@ -111,15 +112,17 @@ func analyzeProjectNgram(ctx context.Context, projectPath, scope string, include
 		res.Config.AllowPublicRenames = true
 	}
 	client := engineClientFromSettings()
-	tok, _ := ngramopt.NewTokenizer(ngramopt.TokenizerConfig{EngineClient: client})
 	analytics := &ngramopt.AnalyticsContext{}
+	model := ""
 	if client != nil && client.Enabled() {
 		cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		if st, serr := client.GetStats(cctx, safeRepoSlug(projectPath)); serr == nil && st.Connected {
 			analytics.EngineStats = &st
+			model = engineclient.SoleLoadedModel(st.LoadedVocabs)
 		}
 		cancel()
 	}
+	tok, _ := ngramopt.NewTokenizer(ngramopt.TokenizerConfig{EngineClient: client, Model: model})
 	clusters := ngramopt.DetectClusters(*res, res.Config, tok, analytics)
 	report := ngramopt.ScoreAndRank(clusters, *res, tok, analytics)
 	diffPrev, derr := ngramopt.PreviewDiff(projectPath, report.Clusters)
