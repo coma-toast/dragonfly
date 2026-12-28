@@ -676,6 +676,26 @@ func TestCompactionEmissionGatingDebounceAndProxyEndpoints(t *testing.T) {
 	h.ServeHTTP(recOffline, reqOffline)
 	require.Equal(t, http.StatusOK, recOffline.Code)
 	assert.Contains(t, recOffline.Body.String(), `"connected":false`)
+
+	// 5. Empty project_path and repo_id still emit a non-empty fallback repo_id.
+	engineOffline.Store(false)
+	mu.Lock()
+	capturedBundles = nil
+	mu.Unlock()
+	err = EmitCompactionBundle(context.Background(), "", "sess-fallback", "compaction", []RawCompactionSpan{
+		{Text: "fallback span one", SourceKind: "message", Weight: 1},
+	})
+	require.NoError(t, err)
+	reqEmptyRepo := httptest.NewRequest(http.MethodPost, "/api/engine/compaction", strings.NewReader(`{"session_id":"","spans":[{"text":"fallback span two"}]}`))
+	reqEmptyRepo.Host = "127.0.0.1:7830"
+	recEmptyRepo := httptest.NewRecorder()
+	h.ServeHTTP(recEmptyRepo, reqEmptyRepo)
+	require.Equal(t, http.StatusOK, recEmptyRepo.Code)
+	mu.Lock()
+	require.Len(t, capturedBundles, 2)
+	assert.True(t, strings.HasPrefix(capturedBundles[0].RepoID, "session-"))
+	assert.Equal(t, "default", capturedBundles[1].RepoID)
+	mu.Unlock()
 }
 
 func TestCompactionBundleHooksEndToEnd(t *testing.T) {

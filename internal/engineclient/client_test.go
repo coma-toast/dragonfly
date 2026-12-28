@@ -285,6 +285,59 @@ func TestCompactionClientAndCircuitBreaker(t *testing.T) {
 		assert.Equal(t, "repo-1", gotRollback["repo_id"])
 		assert.Equal(t, true, gotRollback["clear_spool"])
 	})
+
+	t.Run("Tokenize omits empty model and 400/404 do not trip circuit breaker", func(t *testing.T) {
+		var payloads []map[string]any
+		var statsCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/tokenize":
+				var body map[string]any
+				require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+				payloads = append(payloads, body)
+				w.WriteHeader(http.StatusNotFound)
+			case "/admin/api/draft/compaction":
+				w.WriteHeader(http.StatusBadRequest)
+			case "/admin/api/ngram/stats":
+				statsCalls.Add(1)
+				_, _ = w.Write([]byte(`{"totals":{"requests_served":1},"repos":[]}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		c := New(Config{
+			Enabled:          true,
+			BaseURL:          srv.URL,
+			Timeout:          time.Second,
+			FailureThreshold: 1,
+			Cooldown:         10 * time.Second,
+		})
+
+		_, err := c.Tokenize(context.Background(), "", "ok")
+		require.Error(t, err)
+		_, err = c.Tokenize(context.Background(), "Qwen4", "ok")
+		require.Error(t, err)
+		require.Len(t, payloads, 2)
+		_, hasModelEmpty := payloads[0]["model"]
+		assert.False(t, hasModelEmpty)
+		assert.Equal(t, "Qwen4", payloads[1]["model"])
+
+		postResp, err := c.PostCompactionBundle(context.Background(), CompactionBundleRequest{
+			RepoID:    "repo-1",
+			SessionID: "s1",
+			Spans:     []CompactionSpan{{Text: "ctx"}},
+		})
+		require.NoError(t, err)
+		assert.Empty(t, postResp.Status)
+
+		ngramStats, err := c.GetStats(context.Background(), "repo-1")
+		require.NoError(t, err)
+		assert.True(t, ngramStats.Connected)
+		assert.Equal(t, int32(1), statsCalls.Load())
+	})
 }
 
 func TestKVIndexClientAndCircuitBreaker(t *testing.T) {
