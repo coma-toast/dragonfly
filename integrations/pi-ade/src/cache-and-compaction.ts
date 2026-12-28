@@ -13,6 +13,8 @@ export interface CacheCompactionConfig {
   keepRecent: number;
   /** Minimum character length before offloading tool results (default 3000). */
   pruneMinChars: number;
+  /** Minimum new entries added before running another turn-end prune batch (default 12). */
+  pruneBatchStep: number;
   /** Whether pruning is enabled (default true). */
   enablePrune: boolean;
   /** Whether to pin memory during agent start (default true). */
@@ -29,6 +31,8 @@ export interface CacheCompactionState {
   pinnedPrefixBlock: string;
   /** Set of entry IDs that have already been pruned. */
   prunedEntryIds: Set<string>;
+  /** Minimum entry count required before the next non-emergency prune batch. */
+  nextPruneMinEntries: number;
 }
 
 /**
@@ -38,11 +42,13 @@ export function loadCacheCompactionConfig(env: Record<string, string | undefined
   const prunePct = parseInt(getEnv(env, "DRAGONFLY_PI_PRUNE_PCT", "AST_ADE_PRUNE_PCT") || "", 10);
   const keepRecent = parseInt(getEnv(env, "DRAGONFLY_PI_PRUNE_KEEP_RECENT", "AST_ADE_PRUNE_KEEP_RECENT") || "", 10);
   const pruneMinChars = parseInt(getEnv(env, "DRAGONFLY_PI_PRUNE_MIN_CHARS", "AST_ADE_PRUNE_MIN_CHARS") || "", 10);
+  const pruneBatchStep = parseInt(getEnv(env, "DRAGONFLY_PI_PRUNE_BATCH_STEP", "AST_ADE_PRUNE_BATCH_STEP") || "", 10);
 
   return {
     prunePct: !isNaN(prunePct) && prunePct > 0 ? prunePct : 65,
     keepRecent: !isNaN(keepRecent) && keepRecent > 0 ? keepRecent : 6,
     pruneMinChars: !isNaN(pruneMinChars) && pruneMinChars > 0 ? pruneMinChars : 3000,
+    pruneBatchStep: !isNaN(pruneBatchStep) && pruneBatchStep > 0 ? pruneBatchStep : 12,
     enablePrune: getEnv(env, "DRAGONFLY_PI_ENABLE_PRUNE", "AST_ADE_ENABLE_PRUNE") !== "false",
     pinMemory: getEnv(env, "DRAGONFLY_PI_PIN_MEMORY", "AST_ADE_PIN_MEMORY") !== "false"
   };
@@ -55,7 +61,8 @@ export function createCacheCompactionState(): CacheCompactionState {
   return {
     memoryFetched: false,
     pinnedPrefixBlock: "",
-    prunedEntryIds: new Set()
+    prunedEntryIds: new Set(),
+    nextPruneMinEntries: 0
   };
 }
 
@@ -225,6 +232,16 @@ export async function handleTurnEndPrune(
     return undefined;
   }
 
+  const emergencyPct = Math.min(95, cfg.prunePct + 20);
+  if (
+    state &&
+    state.nextPruneMinEntries > 0 &&
+    entries.length < state.nextPruneMinEntries &&
+    usage.percent < emergencyPct
+  ) {
+    return undefined;
+  }
+
   // Protect the last N entries
   const protectCount = Math.min(cfg.keepRecent, entries.length);
   const candidates = entries.slice(0, entries.length - protectCount);
@@ -297,6 +314,9 @@ export async function handleTurnEndPrune(
   }
 
   if (edits.length > 0) {
+    if (state) {
+      state.nextPruneMinEntries = entries.length + cfg.pruneBatchStep;
+    }
     return { entries: edits };
   }
 
@@ -335,6 +355,7 @@ export async function handleSessionBeforeCompact(
   const prep = event.preparation;
   const messages = prep.messagesToSummarize ?? [];
   const fileOps = prep.fileOps ?? {};
+  state.nextPruneMinEntries = 0;
 
   dispatchCompactionBundle(client, messages, fileOps);
 

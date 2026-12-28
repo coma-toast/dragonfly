@@ -211,6 +211,10 @@ func (c *Client) recordSuccess() {
 	c.openUntil = time.Time{}
 }
 
+func shouldTripCircuitBreaker(statusCode int) bool {
+	return statusCode == http.StatusTooManyRequests || statusCode >= http.StatusInternalServerError
+}
+
 func (c *Client) recordFailure(now time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -249,7 +253,9 @@ func (c *Client) GetStats(ctx context.Context, repoID string) (StatsResponse, er
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		c.recordFailure(time.Now())
+		if shouldTripCircuitBreaker(resp.StatusCode) {
+			c.recordFailure(time.Now())
+		}
 		return StatsResponse{Connected: false, Mode: "standalone"}, nil
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
@@ -299,7 +305,9 @@ func (c *Client) ResetStats(ctx context.Context, repoID string, clearEntries boo
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		c.recordFailure(time.Now())
+		if shouldTripCircuitBreaker(resp.StatusCode) {
+			c.recordFailure(time.Now())
+		}
 		return ResetResponse{}, nil
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -341,7 +349,9 @@ func (c *Client) Prewarm(ctx context.Context, payload PrewarmRequest) (PrewarmRe
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		c.recordFailure(time.Now())
+		if shouldTripCircuitBreaker(resp.StatusCode) {
+			c.recordFailure(time.Now())
+		}
 		return PrewarmResponse{}, nil
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -365,12 +375,15 @@ func (c *Client) Tokenize(ctx context.Context, model, prompt string) ([]int, err
 	if !c.Enabled() || c.circuitOpen(time.Now()) {
 		return nil, errors.New("dragonfly engine unavailable")
 	}
-	raw, err := json.Marshal(map[string]any{
-		"model":              model,
+	payload := map[string]any{
 		"prompt":             prompt,
 		"add_special_tokens": false,
 		"return_token_strs":  false,
-	})
+	}
+	if trimmed := strings.TrimSpace(model); trimmed != "" {
+		payload["model"] = trimmed
+	}
+	raw, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
 	}
@@ -389,7 +402,9 @@ func (c *Client) Tokenize(ctx context.Context, model, prompt string) ([]int, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		c.recordFailure(time.Now())
+		if shouldTripCircuitBreaker(resp.StatusCode) {
+			c.recordFailure(time.Now())
+		}
 		return nil, errors.New("tokenize request failed: " + resp.Status)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
@@ -442,7 +457,9 @@ func (c *Client) doCompactionRequest(ctx context.Context, method, path string, p
 		return true, ""
 	}
 	if resp.StatusCode >= 400 {
-		c.recordFailure(time.Now())
+		if shouldTripCircuitBreaker(resp.StatusCode) {
+			c.recordFailure(time.Now())
+		}
 		return false, resp.Status
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))

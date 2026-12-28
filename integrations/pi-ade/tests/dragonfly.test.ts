@@ -485,6 +485,8 @@ describe("Cache Stability & Compaction", () => {
       AST_ADE_PRUNE_PCT: "40",
       DRAGONFLY_PI_PRUNE_KEEP_RECENT: "4",
       DRAGONFLY_PI_PRUNE_MIN_CHARS: "2000",
+      DRAGONFLY_PI_PRUNE_BATCH_STEP: "8",
+      AST_ADE_PRUNE_BATCH_STEP: "5",
       DRAGONFLY_PI_ENABLE_PRUNE: "true",
       AST_ADE_ENABLE_PRUNE: "false",
       DRAGONFLY_PI_PIN_MEMORY: "false",
@@ -493,6 +495,7 @@ describe("Cache Stability & Compaction", () => {
     assert.equal(primary.prunePct, 75);
     assert.equal(primary.keepRecent, 4);
     assert.equal(primary.pruneMinChars, 2000);
+    assert.equal(primary.pruneBatchStep, 8);
     assert.equal(primary.enablePrune, true);
     assert.equal(primary.pinMemory, false);
 
@@ -500,14 +503,19 @@ describe("Cache Stability & Compaction", () => {
       AST_ADE_PRUNE_PCT: "50",
       AST_ADE_PRUNE_KEEP_RECENT: "3",
       AST_ADE_PRUNE_MIN_CHARS: "500",
+      AST_ADE_PRUNE_BATCH_STEP: "6",
       AST_ADE_ENABLE_PRUNE: "false",
       AST_ADE_PIN_MEMORY: "false"
     });
     assert.equal(legacy.prunePct, 50);
     assert.equal(legacy.keepRecent, 3);
     assert.equal(legacy.pruneMinChars, 500);
+    assert.equal(legacy.pruneBatchStep, 6);
     assert.equal(legacy.enablePrune, false);
     assert.equal(legacy.pinMemory, false);
+
+    const defaults = loadCacheCompactionConfig({});
+    assert.equal(defaults.pruneBatchStep, 12);
   });
 
   it("should pin memory and return byte-identical systemPrompt suffix across turns", async () => {
@@ -559,6 +567,93 @@ describe("Cache Stability & Compaction", () => {
 
     const res2 = await handleTurnEndPrune({ context: { contextEntries } }, ctx, client, config, stats, state);
     assert.equal(res2, undefined);
+  });
+
+  it("should batch turn-end pruning, bypass on emergency usage, and reset on compact", async () => {
+    mockConfig.mcpMode = "json";
+    const client = new DragonflyClient({ baseUrl: mockUrls.base, mcpUrl: mockUrls.mcp });
+    const config = loadCacheCompactionConfig({
+      DRAGONFLY_PI_PRUNE_PCT: "50",
+      DRAGONFLY_PI_PRUNE_MIN_CHARS: "100",
+      DRAGONFLY_PI_PRUNE_KEEP_RECENT: "2",
+      DRAGONFLY_PI_PRUNE_BATCH_STEP: "4"
+    });
+    const stats = createEmptyStats();
+    const state = createCacheCompactionState();
+    const makeEntry = (i: number) => ({
+      id: `b${i}`,
+      message: { role: "toolResult", toolName: "read", content: "x".repeat(200) }
+    });
+    const contextEntries = Array.from({ length: 10 }, (_, i) => makeEntry(i));
+
+    const first = await handleTurnEndPrune(
+      { context: { contextEntries } },
+      { getContextUsage: () => ({ percent: 60 }) },
+      client,
+      config,
+      stats,
+      state
+    );
+    assert.ok(first);
+    assert.equal(first.entries.length, 8);
+    assert.equal(state.nextPruneMinEntries, 14);
+
+    // 1..3 new entries stay below nextPruneMinEntries and below emergencyPct (70%).
+    for (let next = 10; next < 13; next++) {
+      contextEntries.push(makeEntry(next));
+      const skipped = await handleTurnEndPrune(
+        { context: { contextEntries } },
+        { getContextUsage: () => ({ percent: 60 }) },
+        client,
+        config,
+        stats,
+        state
+      );
+      assert.equal(skipped, undefined);
+    }
+    assert.equal(stats.offloads, 8);
+
+    // 4th new entry hits nextPruneMinEntries (14) and triggers the next batch.
+    contextEntries.push(makeEntry(13));
+    const second = await handleTurnEndPrune(
+      { context: { contextEntries } },
+      { getContextUsage: () => ({ percent: 60 }) },
+      client,
+      config,
+      stats,
+      state
+    );
+    assert.ok(second);
+    assert.equal(second.entries.length, 4);
+    assert.equal(state.nextPruneMinEntries, 18);
+
+    // Emergency usage (>= 70%) bypasses cooldown immediately.
+    contextEntries.push(makeEntry(14));
+    const emergency = await handleTurnEndPrune(
+      { context: { contextEntries } },
+      { getContextUsage: () => ({ percent: 75 }) },
+      client,
+      config,
+      stats,
+      state
+    );
+    assert.ok(emergency);
+    assert.equal(emergency.entries.length, 1);
+    assert.equal(state.nextPruneMinEntries, 19);
+
+    // Session compaction resets cooldown.
+    await handleSessionBeforeCompact(
+      {
+        preparation: {
+          firstKeptEntryId: "b10",
+          messagesToSummarize: [{ role: "user", content: "compact me" }],
+          tokensBefore: 1000
+        }
+      },
+      client,
+      state
+    );
+    assert.equal(state.nextPruneMinEntries, 0);
   });
 
   it("should handle session_before_compact", async () => {

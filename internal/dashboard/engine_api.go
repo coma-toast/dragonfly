@@ -125,6 +125,18 @@ func safeRepoSlug(projectPath string) string {
 	return ngramopt.RepoID(projectPath)
 }
 
+func fallbackCompactionRepoID(repoID, sessionID string) string {
+	if trimmed := strings.TrimSpace(repoID); trimmed != "" {
+		return trimmed
+	}
+	if strings.TrimSpace(sessionID) != "" {
+		if slug := safeRepoSlug(sessionID); slug != "" {
+			return "session-" + slug
+		}
+	}
+	return "default"
+}
+
 func engineConfigFromSettings() engineclient.Config {
 	enabled := flags.Enabled(flags.KeyDragonflyEngine)
 	baseURL := strings.TrimSpace(db.GetSetting("dragonfly_engine_url", ""))
@@ -825,7 +837,11 @@ func EmitCompactionBundle(ctx context.Context, projectPath, sessionID, trigger s
 	if !client.Enabled() {
 		return nil
 	}
-	repoID := safeRepoSlug(projectPath)
+	repoID := ""
+	if strings.TrimSpace(projectPath) != "" {
+		repoID = safeRepoSlug(projectPath)
+	}
+	repoID = fallbackCompactionRepoID(repoID, sessionID)
 	sanitized := SanitizeCompactionSpans(projectPath, sessionID, repoID, spans)
 	if len(sanitized) == 0 {
 		return nil
@@ -970,6 +986,7 @@ func handleEngineCompaction(w http.ResponseWriter, r *http.Request) {
 	if repoID == "" && projectPath != "" {
 		repoID = safeRepoSlug(projectPath)
 	}
+	repoID = fallbackCompactionRepoID(repoID, reqBody.SessionID)
 	prewarmOn := flags.Enabled(flags.KeyCompactionDraftPrewarm)
 	tier2On := flags.Enabled(flags.KeyCompactionDraftTier2)
 	cfg := engineConfigFromSettings()
