@@ -563,3 +563,15 @@ func (c *Client) InvalidateKVIndex(ctx context.Context, req KVIndexInvalidateReq
 	}
 	return out, nil
 }
+
+// SoleLoadedModel returns the single loaded model ID from a loaded_vocabs map,
+// or an empty string when zero or multiple models are loaded.
+func SoleLoadedModel(loadedVocabs map[string]string) string {
+	if len(loadedVocabs) != 1 {
+		return ""
+	}
+	for modelID := range loadedVocabs {
+		return strings.TrimSpace(modelID)
+	}
+	return ""
+}

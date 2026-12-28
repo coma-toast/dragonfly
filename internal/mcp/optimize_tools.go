@@ -82,14 +82,16 @@ func handleOptimizeRepo(projectPath, scope string, includeExported bool) string 
 		res.Config.AllowPublicRenames = true
 	}
 	client := engineClientFromMCP()
-	tok, _ := ngramopt.NewTokenizer(ngramopt.TokenizerConfig{EngineClient: client})
 	analytics := &ngramopt.AnalyticsContext{}
+	model := ""
 	if client.Enabled() {
 		// Best-effort stats enrichment; standalone fallback requires zero connectivity.
 		if st, err := client.GetStats(stdctx.Background(), ""); err == nil && st.Connected {
 			analytics.EngineStats = &st
+			model = engineclient.SoleLoadedModel(st.LoadedVocabs)
 		}
 	}
+	tok, _ := ngramopt.NewTokenizer(ngramopt.TokenizerConfig{EngineClient: client, Model: model})
 	clusters := ngramopt.DetectClusters(*res, res.Config, tok, analytics)
 	report := ngramopt.ScoreAndRank(clusters, *res, tok, analytics)
 	b, _ := json.Marshal(report)
