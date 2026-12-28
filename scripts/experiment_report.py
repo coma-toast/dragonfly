@@ -61,6 +61,19 @@ CREATIVE_LANGUAGES = {
     "horse": "html-webgl",
 }
 
+TERMINAL_BENCH_LANGUAGES = {
+    "hello-world": "shell",
+    "fix-git": "git",
+    "fix-permissions": "shell",
+    "csv-to-parquet": "python",
+    "configure-git-webserver": "shell",
+    "simple-web-scraper": "python",
+    "sqlite-db-truncate": "sql",
+    "swe-bench-fsspec": "python",
+    "vim-terminal-task": "shell",
+    "security-vulhub-minio": "security",
+}
+
 ARM_LOG_RE = re.compile(
     r"^\s*\[(?P<task>[^:\]]+):(?P<variant>stock|patched)\s*\]\s+"
     r"status=(?P<status>\S+)\s+score=(?P<score>[0-9.]+)\s+wall=(?P<wall>[0-9.]+)s\s+"
@@ -219,6 +232,7 @@ def build_pairs(
     latency_deadband_pct: float = 10.0,
     feature_filter: str | None = None,
     suite_filter: str | None = None,
+    experiment_filter: set[str] | None = None,
 ) -> list[PairResult]:
     grouped: dict[tuple[str, str], dict[str, dict[str, Any]]] = {}
     for row in rows:
@@ -229,6 +243,8 @@ def build_pairs(
 
     pairs: list[PairResult] = []
     for (exp_id, task_id), sides in sorted(grouped.items()):
+        if experiment_filter and exp_id not in experiment_filter:
+            continue
         ctrl = sides.get("control")
         treat = sides.get("treatment")
         if ctrl is None or treat is None:
@@ -743,6 +759,120 @@ def parse_deepswe_jsonl(
             )
         )
     return rows
+
+
+def parse_paired_arm_jsonls(
+    ctrl_path: Path,
+    treat_path: Path,
+    *,
+    suite: str,
+    experiment_id: str,
+    title: str,
+    model: str,
+    hardware: str,
+    time_cap_s: int | None,
+    features: list[str],
+    control_label: str = "factory-omlx",
+    treatment_label: str = "dragonfly-engine",
+    control_harness: str | None = None,
+    treatment_harness: str | None = None,
+    exclude_tasks: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    def _load(path: Path) -> dict[str, dict[str, Any]]:
+        by_task: dict[str, dict[str, Any]] = {}
+        for raw in path.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line:
+                continue
+            rec = json.loads(line)
+            by_task[str(rec["task_id"])] = rec
+        return by_task
+
+    ctrl_by_task = _load(ctrl_path)
+    treat_by_task = _load(treat_path)
+    excl = exclude_tasks or set()
+    c_harness = control_harness or ("terminus-2" if suite == "terminal-bench" else "pi-no-mcp")
+    t_harness = treatment_harness or ("terminus-2" if suite == "terminal-bench" else "pi-ade+dragonfly-mcp")
+    source = f"{ctrl_path.name}+{treat_path.name}"
+    out: list[dict[str, Any]] = []
+
+    for tid in sorted(set(ctrl_by_task) & set(treat_by_task)):
+        if tid in excl:
+            continue
+        c_rec = ctrl_by_task[tid]
+        t_rec = treat_by_task[tid]
+        if suite == "terminal-bench":
+            if (
+                c_rec.get("failure_mode") == "skipped_rosetta_amd64_crash"
+                or t_rec.get("failure_mode") == "skipped_rosetta_amd64_crash"
+            ):
+                continue
+            c_reqs = int((c_rec.get("proxy") or {}).get("requests") or 0)
+            t_reqs = int((t_rec.get("proxy") or {}).get("requests") or 0)
+            if c_reqs == 0 and t_reqs == 0:
+                continue
+
+        for role, label, harness, rec in (
+            ("control", control_label, c_harness, c_rec),
+            ("treatment", treatment_label, t_harness, t_rec),
+        ):
+            px = rec.get("proxy") or {}
+            deltas = rec.get("deltas") or {}
+            sv = rec.get("server_log") or deltas.get("server_log") or rec.get("server") or {}
+            kv_idx = deltas.get("kv_index") or {}
+            mtp_reqs = int(sv.get("mtp_requests") or 0)
+            mtp_val = _num(sv.get("weighted_tok_per_cycle")) if mtp_reqs > 0 else None
+            passed_raw = rec.get("passed")
+            if passed_raw is None:
+                passed_raw = rec.get("is_resolved")
+            passed = (
+                bool(passed_raw)
+                if passed_raw is not None
+                else (str(rec.get("status") or "").upper() == "PASS")
+            )
+            turns = int(rec.get("loops") or 0) if suite != "terminal-bench" else int(px.get("requests") or 0)
+            lang = str(
+                rec.get("language")
+                or (
+                    TERMINAL_BENCH_LANGUAGES.get(tid, "unknown")
+                    if suite == "terminal-bench"
+                    else DEEPSWE_LANGUAGES.get(tid, "unknown")
+                )
+            )
+            out.append(
+                _make_row(
+                    experiment_id=experiment_id,
+                    experiment_title=title,
+                    arm_role=role,
+                    arm_label=label,
+                    features=features,
+                    suite=suite,
+                    task_id=tid,
+                    language=lang,
+                    model=model,
+                    hardware=hardware,
+                    time_cap_s=time_cap_s,
+                    loaded_model_count=1,
+                    harness=harness,
+                    metrics={
+                        "score": _num(rec.get("score")),
+                        "passed": passed,
+                        "wall_s": _num(rec.get("wall_s")),
+                        "turns": turns,
+                        "median_ttft_s": _num(px.get("median_ttft_s")),
+                        "mean_tps": _num(px.get("mean_tps")),
+                        "prompt_tokens": int(px.get("prompt_tokens") or 0),
+                        "cached_tokens": int(px.get("cached_tokens") or 0),
+                        "completion_tokens": int(px.get("completion_tokens") or 0),
+                        "mtp_tok_per_cycle": mtp_val,
+                        "ast_tool_calls": int(rec.get("ast_tool_calls") or 0),
+                        "kv_tokens_saved": int(kv_idx.get("tokens_saved_delta") or 0),
+                        "patch_bytes": int(rec.get("patch_bytes") or 0),
+                    },
+                    source=source,
+                )
+            )
+    return out
 
 
 def parse_deepswe_log(
@@ -1681,6 +1811,7 @@ def _add_common_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--ledger-dir", type=Path, default=DEFAULT_LEDGER_DIR)
     p.add_argument("--feature", default=None)
     p.add_argument("--suite", default=None)
+    p.add_argument("--experiment", dest="experiment_filter", default=None, help="Comma-separated experiment_id filter")
     p.add_argument("--include-confounded", action="store_true")
     p.add_argument("--score-deadband", type=float, default=2.0)
     p.add_argument("--latency-deadband", type=float, default=10.0)
@@ -1715,6 +1846,11 @@ def main(argv: list[str] | None = None) -> int:
     p_ing.add_argument("--out", type=Path, default=None)
     p_ing.add_argument("--deepswe-jsonl", type=Path, default=None)
     p_ing.add_argument("--deepswe-log", type=Path, default=None)
+    p_ing.add_argument("--paired-tb-jsonls", nargs=2, type=Path, metavar=("CTRL", "TREAT"), default=None)
+    p_ing.add_argument("--paired-deepswe-jsonls", nargs=2, type=Path, metavar=("CTRL", "TREAT"), default=None)
+    p_ing.add_argument("--control-label", default="factory-omlx")
+    p_ing.add_argument("--treatment-label", default="dragonfly-engine")
+    p_ing.add_argument("--exclude-tasks", default="")
     p_ing.add_argument("--sqlite-db", type=Path, default=None)
     p_ing.add_argument("--ast-ab-batch", default=None)
     p_ing.add_argument("--ctrl-mode", default="ast_codec_off")
@@ -1747,7 +1883,40 @@ def main(argv: list[str] | None = None) -> int:
         features = [f.strip() for f in args.features.split(",") if f.strip()]
         time_cap_s = None if str(args.time_cap).lower() in ("unlimited", "none", "") else int(args.time_cap)
         title = args.title or args.experiment_id
-        if args.deepswe_jsonl:
+        exclude_tasks = {t.strip() for t in args.exclude_tasks.split(",") if t.strip()}
+        if args.paired_tb_jsonls:
+            ctrl_p, treat_p = args.paired_tb_jsonls
+            rows = parse_paired_arm_jsonls(
+                ctrl_p,
+                treat_p,
+                suite="terminal-bench",
+                experiment_id=args.experiment_id,
+                title=title,
+                model=args.model,
+                hardware=args.hardware,
+                time_cap_s=time_cap_s,
+                features=features,
+                control_label=args.control_label,
+                treatment_label=args.treatment_label,
+                exclude_tasks=exclude_tasks,
+            )
+        elif args.paired_deepswe_jsonls:
+            ctrl_p, treat_p = args.paired_deepswe_jsonls
+            rows = parse_paired_arm_jsonls(
+                ctrl_p,
+                treat_p,
+                suite="deepswe",
+                experiment_id=args.experiment_id,
+                title=title,
+                model=args.model,
+                hardware=args.hardware,
+                time_cap_s=time_cap_s,
+                features=features,
+                control_label=args.control_label,
+                treatment_label=args.treatment_label,
+                exclude_tasks=exclude_tasks,
+            )
+        elif args.deepswe_jsonl:
             rows = parse_deepswe_jsonl(
                 args.deepswe_jsonl,
                 experiment_id=args.experiment_id,
@@ -1793,19 +1962,25 @@ def main(argv: list[str] | None = None) -> int:
                 treat_loaded_models=args.treat_loaded_models,
             )
         else:
-            ap.error("specify one ingest source: --deepswe-jsonl, --deepswe-log, --sqlite-db + --ast-ab-batch/--creative-pair, or --seed-workspace")
+            ap.error("specify one ingest source: --paired-tb-jsonls, --paired-deepswe-jsonls, --deepswe-jsonl, --deepswe-log, --sqlite-db + --ast-ab-batch/--creative-pair, or --seed-workspace")
             return 2
         added, total = _upsert_jsonl(args.out, rows)
         print(f"Upserted {len(rows)} rows into {args.out} (added={added}, total={total})")
         return 0
 
     all_rows = load_ledger(args.ledger_dir)
+    exp_filter = (
+        {e.strip() for e in args.experiment_filter.split(",") if e.strip()}
+        if args.experiment_filter
+        else None
+    )
     pairs = build_pairs(
         all_rows,
         score_deadband=args.score_deadband,
         latency_deadband_pct=args.latency_deadband,
         feature_filter=args.feature,
         suite_filter=args.suite,
+        experiment_filter=exp_filter,
     )
 
     if args.cmd == "summary":

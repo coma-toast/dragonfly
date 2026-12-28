@@ -124,7 +124,7 @@ class TestCommittedLedgerAndSkill(unittest.TestCase):
         rows = er.load_ledger(er.DEFAULT_LEDGER_DIR)
         pairs = er.build_pairs(rows)
         summaries = er.summarize_experiments(pairs, include_confounded=False)
-        self.assertEqual(len(summaries), 16)
+        self.assertEqual(len(summaries), 19)
         exp_ids = {s["experiment_id"] for s in summaries}
         for required in (
             "deepswe-unlimited-m2max-pr5-pr7",
@@ -137,6 +137,9 @@ class TestCommittedLedgerAndSkill(unittest.TestCase):
             "deepswe-codec-2026-12-09",
             "micro-compaction-draft-jd548",
             "micro-kv-prefix-stability-pr5",
+            "terminal-bench-curated10-qwen4-allexp-vs-factory",
+            "deepswe-curated10-qwen4-allexp-v1-vs-factory",
+            "deepswe-curated10-qwen4-allexp-v2-vs-factory",
         ):
             self.assertIn(required, exp_ids)
 
@@ -145,6 +148,12 @@ class TestCommittedLedgerAndSkill(unittest.TestCase):
         self.assertEqual(by_id["creative-multiturn-confounded-3models"]["pairs"], 0)
         self.assertEqual(by_id["deepswe-unlimited-m2max-pr5-pr7"]["pairs"], 10)
         self.assertEqual(by_id["deepswe-unlimited-m2max-pr5-pr7"]["counts"]["unsolved_floor"], 5)
+        self.assertEqual(by_id["terminal-bench-curated10-qwen4-allexp-vs-factory"]["pairs"], 8)
+        self.assertEqual(by_id["terminal-bench-curated10-qwen4-allexp-vs-factory"]["confounded"], 0)
+        self.assertEqual(by_id["deepswe-curated10-qwen4-allexp-v1-vs-factory"]["pairs"], 10)
+        self.assertEqual(by_id["deepswe-curated10-qwen4-allexp-v1-vs-factory"]["confounded"], 0)
+        self.assertEqual(by_id["deepswe-curated10-qwen4-allexp-v2-vs-factory"]["pairs"], 10)
+        self.assertEqual(by_id["deepswe-curated10-qwen4-allexp-v2-vs-factory"]["confounded"], 0)
 
         for dim in ("feature", "context-depth", "suite", "language"):
             sliced = er.compute_slices(pairs, dim, include_confounded=False)
@@ -172,6 +181,103 @@ class TestCommittedLedgerAndSkill(unittest.TestCase):
         self.assertNotIn(": ", desc_line.removeprefix("description:").strip())
         embed_go = (REPO_ROOT / "skills" / "embed.go").read_text(encoding="utf-8")
         self.assertNotIn("experiment-report", embed_go)
+
+
+class TestPairedArmIngestAndExperimentFilter(unittest.TestCase):
+    def test_tb_exclusions_nested_server_log_and_zero_mtp_requests(self) -> None:
+        ctrl_tb = [
+            {
+                "task_id": "hello-world",
+                "status": "PASS",
+                "is_resolved": True,
+                "score": 100.0,
+                "wall_s": 40.0,
+                "proxy": {"requests": 2, "median_ttft_s": 1.2, "mean_tps": 76.0, "prompt_tokens": 1000, "cached_tokens": 400, "completion_tokens": 200},
+                "server_log": {"mtp_requests": 2, "weighted_tok_per_cycle": 2.69},
+            },
+            {
+                "task_id": "fix-git",
+                "status": "FAIL",
+                "is_resolved": False,
+                "score": 0.0,
+                "failure_mode": "unknown_agent_error",
+                "wall_s": 18.0,
+                "proxy": {"requests": 0},
+            },
+            {
+                "task_id": "security-vulhub-minio",
+                "status": "FAIL",
+                "is_resolved": False,
+                "score": 0.0,
+                "failure_mode": "skipped_rosetta_amd64_crash",
+                "wall_s": 0.0,
+                "proxy": {"requests": 0},
+            },
+        ]
+        treat_tb = [
+            {
+                "task_id": "hello-world",
+                "status": "PASS",
+                "is_resolved": True,
+                "score": 100.0,
+                "wall_s": 45.0,
+                "proxy": {"requests": 2, "median_ttft_s": 1.0, "mean_tps": 70.0, "prompt_tokens": 1000, "cached_tokens": 400, "completion_tokens": 200},
+                "deltas": {
+                    "server_log": {"mtp_requests": 0, "weighted_tok_per_cycle": 0.0},
+                    "kv_index": {"tokens_saved_delta": 1234},
+                },
+            },
+            {
+                "task_id": "fix-git",
+                "status": "FAIL",
+                "is_resolved": False,
+                "score": 0.0,
+                "failure_mode": "unknown_agent_error",
+                "wall_s": 18.0,
+                "proxy": {"requests": 0},
+            },
+            {
+                "task_id": "security-vulhub-minio",
+                "status": "FAIL",
+                "is_resolved": False,
+                "score": 0.0,
+                "failure_mode": "no_results_json",
+                "wall_s": 3000.0,
+                "proxy": {"requests": 71},
+            },
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            c_path = Path(td) / "ctrl.jsonl"
+            t_path = Path(td) / "treat.jsonl"
+            c_path.write_text("\n".join(json.dumps(r) for r in ctrl_tb) + "\n", encoding="utf-8")
+            t_path.write_text("\n".join(json.dumps(r) for r in treat_tb) + "\n", encoding="utf-8")
+            rows = er.parse_paired_arm_jsonls(
+                c_path,
+                t_path,
+                suite="terminal-bench",
+                experiment_id="tb-test",
+                title="TB Test",
+                model="M1",
+                hardware="M2 Max 64GB",
+                time_cap_s=7200,
+                features=["kv_hashmap_index"],
+            )
+            self.assertEqual(len(rows), 2)
+            by_role = {r["arm_role"]: r for r in rows}
+            self.assertEqual(by_role["control"]["task_id"], "hello-world")
+            self.assertEqual(by_role["control"]["metrics"]["mtp_tok_per_cycle"], 2.69)
+            self.assertIsNone(by_role["treatment"]["metrics"]["mtp_tok_per_cycle"])
+            self.assertEqual(by_role["treatment"]["metrics"]["kv_tokens_saved"], 1234)
+            self.assertEqual(by_role["treatment"]["language"], "shell")
+            self.assertEqual(by_role["treatment"]["invariants"]["harness"], "terminus-2")
+
+            other = dict(by_role["control"], experiment_id="other-exp")
+            other_t = dict(by_role["treatment"], experiment_id="other-exp")
+            filtered = er.build_pairs(
+                [*rows, other, other_t],
+                experiment_filter={"tb-test"},
+            )
+            self.assertEqual([p.experiment_id for p in filtered], ["tb-test"])
 
 
 if __name__ == "__main__":
